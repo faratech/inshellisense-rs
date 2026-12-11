@@ -1,6 +1,6 @@
 [package]
 name = "inshellisense-rs"
-version = "0.0.10"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 description = "Rust port of inshellisense: IDE-style autocomplete as ghost text for your shell"
@@ -17,10 +17,10 @@ path = "src/bin/parity_scan.rs"
 
 [dependencies]
 vt100 = { package = "vt100-ctt", version = "0.17.1", default-features = false }
-anyhow = "1.0.104"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
-toml = "1.2.2"
+anyhow = "1.0.105"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+toml = "1.2.3"
 unicode-width = "0.2.3"
 ruzstd = "0.9.1"
 
@@ -28,7 +28,7 @@ ruzstd = "0.9.1"
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Console",

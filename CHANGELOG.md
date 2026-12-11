@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-10
+
+First 0.1 release: the 0.0.10 audit fixes plus a dependency refresh.
+
+### Changed
+- Refresh dependencies: `windows-sys` 0.101.0, `anyhow` 1.0.105, `serde`
+  1.0.230, `serde_json` 1.0.157, `toml` 1.2.3 and their lockfile updates.
+- Extractor: `@types/node` 26.6.12; `minimatch` 11.0.12 clears the
+  Dependabot advisory against 11.0.9.
+- CI: Rust 1.100.1 (matching `rust-toolchain.toml`), `actions/setup-node`
+  v7.2.0, Node.js 26.15.0.
+
 ## [0.0.10] - 2026-12-10
 
 Resolves the December 2026 audit tracked in GitHub issues #211 through #234,
