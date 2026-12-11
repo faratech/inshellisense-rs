@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-10
+
 Resolves the December 2026 audit tracked in GitHub issues #211 through #234,
 plus #158, #159, #192 and #193 from the previous backlog.
 
