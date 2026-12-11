@@ -12,7 +12,7 @@ cargo test --all-targets       # unit, CLI, and parity-corpus tests
 cargo clippy --release --all-targets -- -D warnings
 ```
 
-The binary is ~5.8 MB stripped (3.8 MB of that is the embedded zstd-compressed spec bundle).
+The binary is ~6.2 MB stripped (4.0 MB of that is the embedded spec bundle). CI fails it above 6 MiB.
 
 ## Architecture
 
@@ -59,9 +59,9 @@ Windows uses `windows-sys` crate (target-gated, zero impact on Linux/macOS). Sup
 
 Specs are lazy-loaded, matching upstream's dynamic-import model:
 
-1. At startup: decompress `specs-data/bundle.json.zst` (3.8 MB → 74 MB), scan top-level JSON keys via `serde_json::RawValue` (~75 ms). No spec values are parsed yet.
-2. On first `registry.get("git")`: deserialize just that spec's JSON bytes (~1 ms), cache it.
-3. The bundle is generated from extractor output under `specs-data/extras/` + `specs-data/embed/`; runtime JSON overrides can also come from `INSH_RS_SPECS_DIR` or `[specs].path`.
+1. At startup: read the index of `specs-data/bundle.bin` (~2 ms) — every key's frame, byte range, root names, icon and priority. No spec is decompressed or parsed. First-word completion is answered from this index alone (`Registry::root_meta`).
+2. On first `registry.get("git")`: decompress the one ~8 MiB zstd frame holding it (~15 ms), deserialize just that spec, cache it, drop the frame.
+3. `bundle.bin` is built by `tools/extractor/bundle.ts` (`npm run bundle -- <bundle.json[.zst]>`) from one JSON object of key → spec; see its header for the layout. Frames stay at 8 MiB because smaller ones push the binary over its 6 MiB ceiling. Runtime JSON overrides can also come from `INSH_RS_SPECS_DIR` or `[specs].path`.
 
 ## Coreutils integration
 
@@ -99,7 +99,7 @@ We intentionally avoid: clap, portable-pty, crossterm, rayon, dirs, once_cell.
 - **Single stdout writer.** Renderers take `&mut impl Write`, never own a `Stdout` handle.
 - **Platform-abstracted event loop.** `PtyHandle::poll()` blocks until data arrives. Zero CPU when idle on all platforms (libc::poll on Unix, WaitForMultipleObjects on Windows).
 - **Signal/ctrl handlers.** Unix: SIGTERM/SIGHUP/SIGINT restore termios. Windows: SetConsoleCtrlHandler restores console mode while raw input leaves Ctrl-C/Ctrl-Break available to the child shell.
-- **Background engine load.** Registry decompresses + indexes on a background thread (~200 ms).
+- **Background engine load.** Registry reads the bundle index on a background thread (~2 ms); history and aliases load there too.
 - **Windows stdin via ReadConsoleInputW (consoles) / ReadFile relay (pipes).** Console handles read raw KEY_EVENTs converted to VT sequences; piped stdin (mintty, CI, redirections) is detected at spawn and its bytes are relayed verbatim. Never blocks on line mode. Synthetic ENABLE_VIRTUAL_TERMINAL_INPUT records are filtered — but only when they carry neither a virtual key nor a character, so pastes, IME text, and unmappable characters survive (#51). Alt acts as xterm Meta (ESC prefix) (#62).
 - **Windows PTY output via PeekNamedPipe.** ConPTY signals the pipe handle even without data; plain ReadFile would deadlock the event loop.
 - **Deferred PromptEnd anchor.** ConPTY sends OSC 6973 markers in a separate chunk before the screen-paint bytes. The anchor is applied after the next batch of bytes updates the vt100 screen.

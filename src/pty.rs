@@ -219,6 +219,9 @@ fn input_state_signature(tracker: &TermTracker) -> u64 {
     hash.finish()
 }
 
+/// Longest forwarded input whose echo is predicted exactly.
+const MAX_MODELED_INPUT: usize = 256;
+
 /// Track request identity separately from text: forwarding a key invalidates
 /// both the current results and any response still in flight, even before the
 /// shell echoes the edit (#142).
@@ -255,6 +258,13 @@ impl SuggestRequests {
             }
         });
         pending.allow_bell &= allow_bell;
+        // Modeling a large paste character by character costs a hash
+        // insert per character, and a rehash of the whole line per
+        // character when it lands mid-line. Past this size wait for any
+        // change instead, as for edits the model cannot predict (#233).
+        if bytes.len() > MAX_MODELED_INPUT {
+            pending.expected = None;
+        }
         if let Some(expected) = pending.expected.as_mut()
             && !expected.apply(bytes, &mut pending.checkpoints)
         {
@@ -394,11 +404,50 @@ impl SuggestResponse {
     }
 }
 
+/// What one request produces: the ranked completion plus the history
+/// fallback for the same text.
+type Completed = (crate::suggest::Completion, Option<String>);
+
 fn suggestion_worker(
     engine: &std::sync::RwLock<Option<Engine>>,
     req_rx: std::sync::mpsc::Receiver<SuggestRequest>,
     res_tx: std::sync::mpsc::Sender<SuggestResponse>,
+    waker: platform::Waker,
 ) {
+    suggestion_worker_with(engine, req_rx, res_tx, waker, |engine, typed, cwd| {
+        let completion = engine.completion(typed, cwd);
+        // The ghost for a ranked suggestion is built on the event loop from
+        // the suggestion itself, so only the history fallback is needed from
+        // the engine. (`Engine::suggest` would also run `suggest_blob`, and
+        // every generator, again.)
+        (completion, engine.history_tail(typed))
+    });
+}
+
+/// The worker loop, with the completion step injectable so a test can make
+/// it panic.
+fn suggestion_worker_with(
+    engine: &std::sync::RwLock<Option<Engine>>,
+    req_rx: std::sync::mpsc::Receiver<SuggestRequest>,
+    res_tx: std::sync::mpsc::Sender<SuggestResponse>,
+    waker: platform::Waker,
+    complete: impl Fn(&Engine, &str, &str) -> Completed,
+) {
+    // Every response wakes the event loop, which otherwise only noticed it
+    // when its poll timed out (#226).
+    let send = |response| {
+        let sent = res_tx.send(response).is_ok();
+        waker.wake();
+        sent
+    };
+    let empty = |signature, typed| SuggestResponse {
+        signature,
+        typed,
+        ranked: Vec::new(),
+        history_tail: None,
+        partial: Partial::default(),
+        argument_hint: None,
+    };
     while let Ok(mut request) = req_rx.recv() {
         // Only the newest request matters; drop anything queued behind
         // it so a burst of keystrokes doesn't run N generators.
@@ -408,55 +457,56 @@ fn suggestion_worker(
         let (sig, typed, cwd, cancellation) = request;
         let Ok(guard) = engine.read() else { continue };
         let Some(engine_ref) = guard.as_ref() else {
-            let _ = res_tx.send(SuggestResponse {
-                signature: sig,
-                typed,
-                ranked: Vec::new(),
-                history_tail: None,
-                partial: Partial::default(),
-                argument_hint: None,
-            });
+            send(empty(sig, typed));
             continue;
         };
-        let crate::suggest::Completion {
-            suggestions: ranked,
-            active_token,
-            argument_description,
-        } = crate::generator::with_request(cancellation.clone(), || {
-            engine_ref.completion(&typed, &cwd)
-        });
+        // A panic while completing one line must cost that line's
+        // suggestions, not the session: when this thread died, the next
+        // keystroke found the channel closed and the event loop exited,
+        // hanging up the user's shell (#214).
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::generator::with_request(cancellation.clone(), || {
+                complete(engine_ref, &typed, &cwd)
+            })
+        }));
+        let Ok((completion, history_tail)) = outcome else {
+            send(empty(sig, typed));
+            continue;
+        };
         if cancellation
             .as_ref()
             .is_some_and(crate::generator::Cancellation::is_cancelled)
         {
             continue;
         }
+        let crate::suggest::Completion {
+            suggestions: ranked,
+            active_token,
+            argument_description,
+        } = completion;
         let partial = active_token
             .map(|token| Partial {
                 text: token.token,
                 consumed: token.token_length,
             })
             .unwrap_or_default();
-        // The ghost for a ranked suggestion is built on the event
-        // loop from the suggestion itself, so only the history
-        // fallback is needed from the engine. (`Engine::suggest`
-        // would also run `suggest_blob`, and every generator, again.)
-        let history_tail = engine_ref.history_tail(&typed);
-        if res_tx
-            .send(SuggestResponse {
-                signature: sig,
-                typed,
-                ranked,
-                history_tail,
-                partial,
-                argument_hint: argument_description,
-            })
-            .is_err()
-        {
+        if !send(SuggestResponse {
+            signature: sig,
+            typed,
+            ranked,
+            history_tail,
+            partial,
+            argument_hint: argument_description,
+        }) {
             return;
         }
     }
 }
+
+/// The first panic message from a thread other than the event loop's, kept
+/// until the session is over: printing it immediately scribbles over a
+/// raw-mode screen the tracker cannot see.
+static BACKGROUND_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Spawn a wrapped shell.
 ///
@@ -471,6 +521,14 @@ pub fn run_wrapped(
     ui_override: Option<UiMode>,
     test: bool,
 ) -> Result<()> {
+    // Without a terminal on stdin there is nothing to wrap. Checked before
+    // any work: the alias probe's `bash -i -c` used to reach this point via
+    // the rc snippet and fork a full interactive shell only to give up (#216).
+    #[cfg(unix)]
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        anyhow::bail!("stdin is not an interactive terminal; `is start` must run inside a shell");
+    }
+
     // Make sure the vendored shell integration scripts are on disk.
     crate::resources::unpack()?;
 
@@ -532,11 +590,23 @@ pub fn run_wrapped(
         anyhow::bail!("stdin is not an interactive terminal; `is start` must run inside a shell");
     }
     platform::install_signal_handlers();
+    let waker = pty.waker();
+    #[cfg(unix)]
+    platform::wake_on_signals(&waker);
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        platform::disable_raw_mode();
-        prev_hook(info);
+        // Only a panic on the event-loop thread ends the session. Restoring
+        // the terminal for a background thread's panic left the loop running
+        // on a cooked terminal (#214).
+        if thread::current().name() == Some("main") {
+            platform::disable_raw_mode();
+            prev_hook(info);
+        } else if let Ok(mut first) = BACKGROUND_PANIC.lock()
+            && first.is_none()
+        {
+            *first = Some(info.to_string());
+        }
     }));
 
     // Clear the host terminal on startup — matches upstream's
@@ -567,11 +637,17 @@ pub fn run_wrapped(
         let engine = engine.clone();
         let alias_shell = shell;
         let use_aliases = cfg.use_aliases;
+        let waker = waker.clone();
         thread::spawn(move || {
             let registry = Registry::new_with_defaults();
             // Seed the snapshot from the WRAPPED shell, not the parent's.
+            // Note the revision first, so a write racing the read is seen
+            // at the next prompt; without it the first prompt always
+            // reloaded what was just read (#231).
+            let revision = history::revision(alias_shell);
             let hist = history::load_for(alias_shell);
-            let mut built = Engine::new(registry, hist);
+            let mut built = Engine::new(registry, Vec::new());
+            built.set_history(hist, revision);
             built.set_shell(alias_shell);
             // Publish first, then decorate with aliases: loading them spawns
             // an interactive shell that sources the user's rc files, and a
@@ -581,8 +657,10 @@ pub fn run_wrapped(
             if let Ok(mut slot) = engine.write() {
                 *slot = Some(built);
             }
+            waker.wake();
             if use_aliases && load_engine_aliases(&engine, || crate::alias::load(alias_shell)) {
                 let _ = aliases_tx.send(());
+                waker.wake();
             }
         });
     }
@@ -595,7 +673,8 @@ pub fn run_wrapped(
     let (res_tx, res_rx) = std::sync::mpsc::channel::<SuggestResponse>();
     {
         let engine = engine.clone();
-        thread::spawn(move || suggestion_worker(&engine, req_rx, res_tx));
+        let waker = waker.clone();
+        thread::spawn(move || suggestion_worker(&engine, req_rx, res_tx, waker));
     }
 
     let stdout = std::io::stdout();
@@ -630,7 +709,7 @@ pub fn run_wrapped(
     let mut submitting = false;
     // Inside a bracketed paste (ESC[200~ .. ESC[201~) stdin bytes are
     // literal text, never UI keys (#115). Persists across reads.
-    let mut in_bracketed_paste = false;
+    let mut stdin_framer = StdinFramer::default();
     // Tracks the background registry load so the first tick after it lands
     // can redraw the suggestion for text already on the line.
     let mut engine_was_ready = false;
@@ -641,18 +720,17 @@ pub fn run_wrapped(
     let mut history_tail: Option<String> = None;
     let mut ranked_partial = Partial::default();
     let mut argument_hint = None;
+    let mut worker_alive = true;
+    let history_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let mut pty_buf = [0u8; 4096];
     let mut stdin_buf = [0u8; 1024];
 
     // The wrapped shell's exit status is ours to report: `is start` then
-    // `exit 42` must exit 42, not 0. Stays 0 if we leave the loop for any
-    // reason other than the child exiting.
-    let mut child_exit_code = 0;
-
-    loop {
+    // `exit 42` must exit 42, not 0. The child exiting is the only way out
+    // of the loop.
+    let child_exit_code = loop {
         if let Some(code) = pty.try_wait() {
-            child_exit_code = code;
             // Drain remaining PTY output before shutting down. The child's
             // final output (including console-mode-reset sequences) must
             // reach the parent terminal — but the drain must be BOUNDED:
@@ -671,7 +749,7 @@ pub fn run_wrapped(
                 std::time::Duration::from_millis(500),
             );
             out.flush().ok();
-            break;
+            break code;
         }
 
         // SIGWINCH — one ioctl per wakeup.
@@ -682,11 +760,14 @@ pub fn run_wrapped(
         {
             tracker.resize(new_rows, new_cols);
             pty.resize(new_rows, new_cols);
+            renderer.forget_popup_underlay();
             renderer.clear(&mut out).ok();
         }
 
         // Block until data arrives on PTY or stdin (0% CPU idle).
-        let (pty_ready, stdin_ready) = pty.poll(50);
+        // Threads that change what should be drawn wake this poll; the
+        // timeout is only a safety net (#226).
+        let (pty_ready, stdin_ready) = pty.poll(platform::IDLE_POLL_MS);
 
         // The registry loads on a background thread. Without this check a user
         // who finished typing before the load completed saw no suggestion at
@@ -770,14 +851,14 @@ pub fn run_wrapped(
                     .iter()
                     .any(|(_, e)| matches!(e, ansi::IsEvent::PromptStart));
                 if prompt_started {
-                    // `try_write`, never `write`: the suggestion worker may be
-                    // holding the read lock across a slow generator, and this
-                    // refresh is best-effort.
-                    if let Ok(mut guard) = engine.try_write()
-                        && let Some(engine) = guard.as_mut()
-                    {
-                        engine.refresh_history();
-                    }
+                    // Reading and parsing the history file ran right here on
+                    // the event loop at every prompt after a command (#231).
+                    reload_history_in_background(
+                        &engine,
+                        &history_reload,
+                        history::revision,
+                        history::load_for,
+                    );
                 }
                 let was_terminal_app_active = tracker.terminal_app_active();
                 tracker.feed_ordered(&clean, &osc_events);
@@ -795,7 +876,7 @@ pub fn run_wrapped(
                     ranked_partial = Partial::default();
                     argument_hint = None;
                     popup_mode = PopupMode::Hidden;
-                    in_bracketed_paste = false;
+                    stdin_framer.end_paste();
                     last_stdin_was_history = false;
                 }
                 requests.observe(&tracker, prompt_started, clean.contains(&ansi::BEL));
@@ -813,6 +894,10 @@ pub fn run_wrapped(
         if stdin_ready {
             let n = pty.read_stdin(&mut stdin_buf);
             if tracker.terminal_app_active() {
+                let held = stdin_framer.take_pending();
+                if !held.is_empty() {
+                    pty.pty_write(&held);
+                }
                 if n > 0 {
                     pty.pty_write(&stdin_buf[..n as usize]);
                 }
@@ -824,35 +909,36 @@ pub fn run_wrapped(
             // *after* a key actually arrives: on Windows the console signals
             // readiness for focus/mouse/resize records too, and anchoring on
             // one of those latched a stale position that could never be reset.
-            if n > 0 && !tracker.has_prompt_anchor() {
+            // Never in a session whose markers work: there a missing anchor
+            // means a foreground program is reading the terminal (#213).
+            if n > 0 && tracker.wants_fallback_anchor() {
                 tracker.set_fallback_anchor();
             }
             if n > 0 {
-                let buf = stdin_buf[..n as usize].to_vec();
-                // One `read` can carry several keys. Dispatch them one at a
-                // time so each is matched against the bindings on its own.
-                for bytes in split_keys(&buf) {
-                    // Bracketed paste: forward verbatim until the end
-                    // marker — no binding matching, no submitting latch,
-                    // no history tracking (#115).
-                    if in_bracketed_paste || bytes == b"\x1b[200~" {
-                        if bytes == b"\x1b[201~" {
-                            in_bracketed_paste = false;
-                        } else if bytes == b"\x1b[200~" {
-                            in_bracketed_paste = true;
+                // One `read` can carry several keys, and a key or a paste
+                // marker can straddle two reads (#159). The framer
+                // reassembles them and keeps a paste together as one run.
+                let filled = n as usize == stdin_buf.len();
+                for unit in stdin_framer.push(&stdin_buf[..n as usize], filled) {
+                    let bytes = match &unit {
+                        StdinUnit::Key(key) => key.as_slice(),
+                        // Bracketed paste: forward verbatim in one write — no
+                        // binding matching, no submitting latch, no history
+                        // tracking (#115), and not one write per character.
+                        StdinUnit::Paste(run) => {
+                            renderer.clear(&mut out).ok();
+                            pty.pty_write(run);
+                            pending_tail = None;
+                            ranked.clear();
+                            ranked_typed.clear();
+                            history_tail = None;
+                            ranked_partial = Partial::default();
+                            argument_hint = None;
+                            popup_mode = PopupMode::Hidden;
+                            requests.forwarded(&tracker, run, false);
+                            continue;
                         }
-                        renderer.clear(&mut out).ok();
-                        pty.pty_write(bytes);
-                        pending_tail = None;
-                        ranked.clear();
-                        ranked_typed.clear();
-                        history_tail = None;
-                        ranked_partial = Partial::default();
-                        argument_hint = None;
-                        popup_mode = PopupMode::Hidden;
-                        requests.forwarded(&tracker, bytes, false);
-                        continue;
-                    }
+                    };
                     // Track Up/Down for history-hide behavior (upstream:
                     // suggestionManager.ts:172-174).
                     last_stdin_was_history = bytes == b"\x1b[A"
@@ -907,7 +993,7 @@ pub fn run_wrapped(
         if tick.made_progress && !tracker.terminal_app_active() {
             let state = tracker.state().clone();
             let cwd = tracker.cwd().to_string();
-            if requests.awaiting_echo || in_bracketed_paste {
+            if requests.awaiting_echo || stdin_framer.in_paste() {
                 last_cmd_signature = state.command.clone();
                 out.flush().ok();
                 continue;
@@ -962,8 +1048,10 @@ pub fn run_wrapped(
                 // line: with the cursor mid-word the suffix isn't typed yet
                 // from the completion engine's point of view.
                 let typed = tracker.command_before_cursor();
-                if tick.schedule(&mut requests, typed, &cwd, &req_tx).is_err() {
-                    break;
+                // A worker that is gone means no more suggestions, never the
+                // end of the user's shell (#214).
+                if worker_alive && tick.schedule(&mut requests, typed, &cwd, &req_tx).is_err() {
+                    worker_alive = false;
                 }
                 // Results for the text on screen have not arrived yet. Leave
                 // the last coherent popup up rather than blanking the screen
@@ -1023,6 +1111,11 @@ pub fn run_wrapped(
                             gap_rows,
                         )
                         .ok();
+                    // The tracker never sees popup bytes, so its screen still
+                    // holds what the popup now covers.
+                    renderer.capture_popup_underlay(tracker.state().cursor_row, |row| {
+                        tracker.row_ansi(row)
+                    });
                     popup_mode = if renderer.popup_visible() {
                         PopupMode::Visible {
                             cursor: active_cursor,
@@ -1047,7 +1140,7 @@ pub fn run_wrapped(
         }
         // No else-sleep needed — recv_timeout at the top of the loop
         // parks the thread when there's no activity.
-    }
+    };
 
     requests.invalidate();
     renderer.clear(&mut out).ok();
@@ -1061,6 +1154,11 @@ pub fn run_wrapped(
     #[cfg(unix)]
     pty.close();
     let _ = std::panic::take_hook();
+    if let Ok(mut first) = BACKGROUND_PANIC.lock()
+        && let Some(message) = first.take()
+    {
+        eprintln!("is: a background task failed during this session: {message}");
+    }
     // Exit with the wrapped shell's status. On Windows this also lets the OS
     // tear down ConPTY — calling ClosePseudoConsole explicitly deadlocks and
     // white-flashes in Windows Terminal.
@@ -1116,6 +1214,51 @@ fn drain_exited_pty(
     }
 }
 
+/// Pick up commands the shell has written to its history file since the
+/// snapshot was taken, on a short-lived thread, at most one at a time. The
+/// file is read with no lock held; only the swap takes the write lock.
+fn reload_history_in_background(
+    engine: &std::sync::Arc<std::sync::RwLock<Option<Engine>>>,
+    in_flight: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    revision_of: fn(Shell) -> Option<std::time::SystemTime>,
+    load: fn(Shell) -> Vec<String>,
+) -> Option<thread::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let engine = engine.clone();
+    let in_flight = in_flight.clone();
+    Some(thread::spawn(move || {
+        struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done(in_flight);
+        let current = match engine.read() {
+            Ok(guard) => guard
+                .as_ref()
+                .and_then(|e| e.shell().map(|shell| (shell, e.history_revision()))),
+            Err(_) => None,
+        };
+        let Some((shell, known)) = current else {
+            return;
+        };
+        let revision = revision_of(shell);
+        if revision.is_some() && revision == known {
+            return;
+        }
+        let history = load(shell);
+        if let Ok(mut guard) = engine.write()
+            && let Some(engine) = guard.as_mut()
+        {
+            engine.set_history(history, revision);
+        }
+    }))
+}
+
 /// Alias discovery sources arbitrary shell startup files. Keep it outside the
 /// engine lock so the event loop and suggestion worker can use the published
 /// engine while the subprocess is running (#119).
@@ -1159,18 +1302,16 @@ fn handle_stdin(
     ranked_partial: &Partial,
 ) -> InputEffect {
     // Ghost-accept (right / End / Ctrl-E).
-    if has_ghost {
-        let ghost_accept: &[&[u8]] = &[b"\x1b[C", b"\x1b[F", b"\x05"];
-        if ghost_accept.contains(&bytes)
-            && let Some(ghost) = pending_tail.take()
-        {
-            renderer.clear(out).ok();
-            // The accept bytes, never the displayed text: they carry the
-            // quoting and the backspaces that rewrite the token.
-            pty.pty_write(&ghost.insert);
-            *popup_mode = PopupMode::Hidden;
-            return InputEffect::Inserted(ghost.insert);
-        }
+    if has_ghost
+        && GHOST_ACCEPT_KEYS.contains(&bytes)
+        && let Some(ghost) = pending_tail.take()
+    {
+        renderer.clear(out).ok();
+        // The accept bytes, never the displayed text: they carry the
+        // quoting and the backspaces that rewrite the token.
+        pty.pty_write(&ghost.insert);
+        *popup_mode = PopupMode::Hidden;
+        return InputEffect::Inserted(ghost.insert);
     }
     // Popup key interception.
     if has_popup && let PopupMode::Visible { cursor } = *popup_mode {
@@ -1262,6 +1403,13 @@ fn handle_stdin(
     }
 }
 
+/// Keys that accept the ghost: Right, End, Ctrl-E. A terminal in application
+/// cursor mode (DECCKM — zsh's `smkx`, which oh-my-zsh and Debian's zshrc
+/// enable) sends the SS3 forms, and only the CSI ones were listed (#193).
+const GHOST_ACCEPT_KEYS: &[&[u8]] = &[
+    b"\x1b[C", b"\x1bOC", b"\x1b[F", b"\x1bOF", b"\x1b[4~", b"\x05",
+];
+
 /// Is this stdin chunk a pure cursor-navigation key that doesn't
 /// modify the command text? These keys should NOT trigger a clear of
 /// the ghost renderer because clearing emits `\x1b[K` (erase line
@@ -1285,6 +1433,111 @@ fn is_cursor_navigation(bytes: &[u8]) -> bool {
     )
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// One unit of user input.
+#[derive(Debug, PartialEq)]
+enum StdinUnit {
+    /// A single key press, matched against the bindings.
+    Key(Vec<u8>),
+    /// A run of bracketed-paste bytes, markers included, forwarded verbatim.
+    Paste(Vec<u8>),
+}
+
+/// Turns stdin reads into keys and paste runs.
+///
+/// A read is a byte stream boundary, not a key boundary: an escape sequence,
+/// a UTF-8 character or a paste marker can be cut by the end of the buffer.
+/// A cut `\x1b[201~` used to leave paste mode latched until the next prompt,
+/// with every later key forwarded blind (#159).
+#[derive(Default)]
+struct StdinFramer {
+    /// Bytes held back from the last read because they may continue.
+    pending: Vec<u8>,
+    in_paste: bool,
+}
+
+impl StdinFramer {
+    fn in_paste(&self) -> bool {
+        self.in_paste
+    }
+
+    /// A new prompt or a full-screen program ends any paste in progress.
+    fn end_paste(&mut self) {
+        self.in_paste = false;
+    }
+
+    fn take_pending(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// `filled`: the read used the whole buffer, so a sequence cut at its
+    /// end will continue in the next read. Otherwise nothing is held back —
+    /// a lone Escape keypress is delivered immediately.
+    fn push(&mut self, input: &[u8], filled: bool) -> Vec<StdinUnit> {
+        let mut data = std::mem::take(&mut self.pending);
+        data.extend_from_slice(input);
+        let mut units = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            if self.in_paste {
+                if let Some(pos) = find_subslice(&data[i..], PASTE_END) {
+                    let end = i + pos + PASTE_END.len();
+                    units.push(StdinUnit::Paste(data[i..end].to_vec()));
+                    self.in_paste = false;
+                    i = end;
+                    continue;
+                }
+                // The end marker may begin in the bytes we have; hold them.
+                let end = data.len() - partial_suffix_len(&data[i..], PASTE_END);
+                if end > i {
+                    units.push(StdinUnit::Paste(data[i..end].to_vec()));
+                }
+                self.pending = data[end..].to_vec();
+                return units;
+            }
+            let rest = &data[i..];
+            if rest.starts_with(PASTE_START) {
+                // The run starts at the marker, so it is forwarded with it.
+                self.in_paste = true;
+                continue;
+            }
+            if filled && is_truncated_key(rest) {
+                self.pending = rest.to_vec();
+                return units;
+            }
+            let len = key_len(rest).clamp(1, rest.len());
+            units.push(StdinUnit::Key(rest[..len].to_vec()));
+            i += len;
+        }
+        units
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Length of the longest proper prefix of `marker` that `data` ends with.
+fn partial_suffix_len(data: &[u8], marker: &[u8]) -> usize {
+    (1..marker.len())
+        .rev()
+        .find(|&k| data.ends_with(&marker[..k]))
+        .unwrap_or(0)
+}
+
+/// Does the key at the front of `rest` run past its end?
+fn is_truncated_key(rest: &[u8]) -> bool {
+    match rest {
+        [0x1b] | [0x1b, b'O'] => true,
+        [0x1b, b'[', tail @ ..] => !tail.iter().any(|b| (0x40..=0x7e).contains(b)),
+        [0x1b, ..] => false,
+        [lead, ..] => utf8_len(*lead) > rest.len(),
+        [] => false,
+    }
+}
+
 /// Split a raw stdin buffer into individual key presses.
 ///
 /// Terminal input is a byte stream, not one key per `read`. Every binding
@@ -1292,6 +1545,7 @@ fn is_cursor_navigation(bytes: &[u8]) -> bool {
 /// (`\x1b[B\x1b[B`) matched nothing and fell through to "close the popup".
 /// Windows makes this the common case: `read_stdin` deliberately drains many
 /// `KEY_EVENT` records into one buffer.
+#[cfg(test)]
 fn split_keys(buf: &[u8]) -> Vec<&[u8]> {
     let mut keys = Vec::new();
     let mut i = 0;
@@ -1668,7 +1922,7 @@ mod tests {
         let (req_tx, req_rx) = std::sync::mpsc::channel();
         let (res_tx, res_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            scope.spawn(|| suggestion_worker(&engine, req_rx, res_tx));
+            scope.spawn(|| suggestion_worker(&engine, req_rx, res_tx, platform::Waker::noop()));
             let mut requests = SuggestRequests::default();
             let tick = SuggestionTick::new(true, false);
             tick.schedule(&mut requests, "slow ", cwd, &req_tx).unwrap();
@@ -1694,6 +1948,89 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #214: a panic while completing one line answers that request with
+    /// nothing and leaves the worker serving the next one. It used to kill
+    /// the thread, and with it the session.
+    #[test]
+    fn worker_survives_a_panicking_completion() {
+        let mut registry = Registry::default();
+        let mut cmd = crate::spec::model::Subcommand::new("fast");
+        cmd.args.push(crate::spec::model::Arg {
+            suggestions: vec![sug("next")],
+            ..Default::default()
+        });
+        registry.insert(cmd);
+        let engine = std::sync::RwLock::new(Some(Engine::new(registry, Vec::new())));
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<SuggestRequest>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                suggestion_worker_with(
+                    &engine,
+                    req_rx,
+                    res_tx,
+                    platform::Waker::noop(),
+                    |engine, typed, cwd| {
+                        assert!(typed != "boom", "injected completion failure");
+                        (engine.completion(typed, cwd), None)
+                    },
+                )
+            });
+            let wait = std::time::Duration::from_secs(5);
+            req_tx.send((1, "boom".into(), "/".into(), None)).unwrap();
+            let failed = res_rx.recv_timeout(wait).expect("a response for the panic");
+            assert_eq!(failed.signature, 1);
+            assert!(failed.ranked.is_empty());
+            req_tx.send((2, "fast ".into(), "/".into(), None)).unwrap();
+            let served = res_rx
+                .recv_timeout(wait)
+                .expect("the worker is still alive");
+            assert_eq!(served.signature, 2);
+            assert_eq!(served.ranked[0].name, "next");
+            drop(req_tx);
+        });
+    }
+
+    /// #231: a prompt reloads history on a background thread, only when the
+    /// file changed since the snapshot.
+    #[test]
+    fn history_reloads_off_the_event_loop_only_when_changed() {
+        use std::sync::{Arc, RwLock, atomic::AtomicBool};
+        let at = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        let mut built = Engine::new(Registry::default(), Vec::new());
+        built.set_history(vec!["old command".into()], at(1));
+        built.set_shell(Shell::Bash);
+        let engine = Arc::new(RwLock::new(Some(built)));
+        let in_flight = Arc::new(AtomicBool::new(false));
+
+        // Unchanged revision: the file is not read (this loader panics).
+        reload_history_in_background(
+            &engine,
+            &in_flight,
+            |_| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            |_| panic!("re-read"),
+        )
+        .unwrap()
+        .join()
+        .expect("an unchanged history file must not be re-read");
+        // Changed: the new snapshot replaces the old one.
+        reload_history_in_background(
+            &engine,
+            &in_flight,
+            |_| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2)),
+            |_| vec!["new command".into()],
+        )
+        .unwrap()
+        .join()
+        .unwrap();
+        let guard = engine.read().unwrap();
+        let reloaded = guard.as_ref().unwrap();
+        assert_eq!(reloaded.history_tail("new c").as_deref(), Some("ommand"));
+        assert_eq!(reloaded.history_tail("old c"), None);
+        assert_eq!(reloaded.history_revision(), at(2));
+        assert!(!in_flight.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
@@ -1813,6 +2150,10 @@ mod tests {
         }
 
         fn close(&mut self) {}
+
+        fn waker(&self) -> platform::Waker {
+            platform::Waker::noop()
+        }
     }
 
     #[test]
@@ -3061,6 +3402,104 @@ mod tests {
         let mut pending = Some(ghost);
         let wrote = press(b"\x1b[C", false, &mut pending, &mut PopupMode::Hidden, &[]);
         assert_eq!(wrote, b"\x08'a b.txt'");
+    }
+
+    fn keys(units: &[StdinUnit]) -> Vec<&[u8]> {
+        units
+            .iter()
+            .map(|unit| match unit {
+                StdinUnit::Key(key) => key.as_slice(),
+                StdinUnit::Paste(run) => run.as_slice(),
+            })
+            .collect()
+    }
+
+    /// #159: the issue's reproduction — a paste whose end marker straddles
+    /// the 1024-byte read — ends paste mode, and keys typed afterwards are
+    /// keys again.
+    #[test]
+    fn paste_end_marker_split_across_reads_ends_the_paste() {
+        let mut framer = StdinFramer::default();
+        let mut first = PASTE_START.to_vec();
+        first.push(b'#');
+        first.extend(std::iter::repeat_n(b'a', 1015));
+        first.extend_from_slice(b"\x1b[");
+        assert_eq!(first.len(), 1024);
+        let units = framer.push(&first, true);
+        assert_eq!(units.len(), 1);
+        assert!(matches!(&units[0], StdinUnit::Paste(run) if run.len() == 1022));
+        assert!(framer.in_paste());
+
+        let units = framer.push(b"201~git ch", false);
+        assert_eq!(units[0], StdinUnit::Paste(PASTE_END.to_vec()));
+        assert!(!framer.in_paste());
+        assert_eq!(keys(&units[1..]), [b"g", b"i", b"t", b" ", b"c", b"h"]);
+    }
+
+    #[test]
+    fn a_paste_is_forwarded_as_one_run() {
+        let mut framer = StdinFramer::default();
+        let units = framer.push(b"x\x1b[200~line one\nline\ttwo\x1b[201~y", false);
+        assert_eq!(
+            units,
+            [
+                StdinUnit::Key(b"x".to_vec()),
+                StdinUnit::Paste(b"\x1b[200~line one\nline\ttwo\x1b[201~".to_vec()),
+                StdinUnit::Key(b"y".to_vec()),
+            ]
+        );
+        // A start marker cut by the buffer end is reassembled too.
+        let units = framer.push(b"ab\x1b[20", true);
+        assert_eq!(keys(&units), [b"a", b"b"]);
+        let units = framer.push(b"0~hi\x1b[201~z", false);
+        assert_eq!(
+            units,
+            [
+                StdinUnit::Paste(b"\x1b[200~hi\x1b[201~".to_vec()),
+                StdinUnit::Key(b"z".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn keys_cut_by_a_full_read_are_reassembled() {
+        let mut framer = StdinFramer::default();
+        assert_eq!(keys(&framer.push(b"ab\x1b[", true)), [b"a", b"b"]);
+        assert_eq!(keys(&framer.push(b"A", false)), [b"\x1b[A"]);
+        assert_eq!(keys(&framer.push(b"x\xe4\xbd", true)), [b"x"]);
+        assert_eq!(keys(&framer.push(b"\xa0", false)), ["你".as_bytes()]);
+        assert_eq!(keys(&framer.push(b"\x1bO", true)), Vec::<&[u8]>::new());
+        assert_eq!(keys(&framer.push(b"C", false)), [b"\x1bOC"]);
+        // A read that did not fill the buffer holds nothing back: a lone
+        // Escape keypress must not wait for the next key.
+        assert_eq!(keys(&framer.push(b"\x1b", false)), [b"\x1b"]);
+        assert!(framer.take_pending().is_empty());
+    }
+
+    /// #193: Right and End accept the ghost in application cursor mode too,
+    /// where the terminal sends SS3 (`ESC O C` / `ESC O F`) instead of CSI.
+    #[test]
+    fn ghost_accept_matches_every_right_and_end_encoding() {
+        let s = Suggestion {
+            name: "checkout".into(),
+            ..Default::default()
+        };
+        let line = "git ch";
+        for key in [
+            b"\x1b[C".as_slice(),
+            b"\x1bOC",
+            b"\x1b[F",
+            b"\x1bOF",
+            b"\x1b[4~",
+            b"\x05",
+        ] {
+            let ghost =
+                suggestion_ghost(&s, line, &current_partial(line), Some(Shell::Zsh)).unwrap();
+            let mut pending = Some(ghost);
+            let wrote = press(key, false, &mut pending, &mut PopupMode::Hidden, &[]);
+            assert_eq!(wrote, b"eckout", "{key:?}");
+            assert!(pending.is_none(), "{key:?}");
+        }
     }
 
     /// A `{cursor}` suggestion accepted through the ghost inserts its

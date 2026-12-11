@@ -188,37 +188,23 @@ pub fn vkey_sequence(vk: u16, mods: Modifiers, scratch: &mut [u8]) -> Option<&[u
             scratch[..3].copy_from_slice(b"\x1bOS");
             Some(&scratch[..3])
         }
-        VK_F5 => {
-            scratch[..6].copy_from_slice(b"\x1b[15~");
-            Some(&scratch[..6])
-        }
-        VK_F6 => {
-            scratch[..6].copy_from_slice(b"\x1b[17~");
-            Some(&scratch[..6])
-        }
-        VK_F7 => {
-            scratch[..6].copy_from_slice(b"\x1b[18~");
-            Some(&scratch[..6])
-        }
-        VK_F8 => {
-            scratch[..6].copy_from_slice(b"\x1b[19~");
-            Some(&scratch[..6])
-        }
-        VK_F9 => {
-            scratch[..6].copy_from_slice(b"\x1b[20~");
-            Some(&scratch[..6])
-        }
-        VK_F10 => {
-            scratch[..6].copy_from_slice(b"\x1b[21~");
-            Some(&scratch[..6])
-        }
-        VK_F11 => {
-            scratch[..6].copy_from_slice(b"\x1b[23~");
-            Some(&scratch[..6])
-        }
-        VK_F12 => {
-            scratch[..6].copy_from_slice(b"\x1b[24~");
-            Some(&scratch[..6])
+        VK_F5..=VK_F12 => {
+            // `CSI <code> ~`, with xterm's gaps at 16 and 22. These arms used
+            // to copy a 5-byte literal into a 6-byte slice, which panics: any
+            // of F5–F12 killed the session (#192).
+            let code = match vk {
+                VK_F5 => 15u8,
+                VK_F6 => 17,
+                VK_F7 => 18,
+                VK_F8 => 19,
+                VK_F9 => 20,
+                VK_F10 => 21,
+                VK_F11 => 23,
+                _ => 24,
+            };
+            let param = mods.any().then(|| mods.xterm_param());
+            let n = write_csi_tilde(scratch, code, param);
+            Some(&scratch[..n])
         }
         _ => None,
     }
@@ -326,7 +312,16 @@ pub fn decode_key_event<'a>(
     // Alt is Meta: xterm sends ESC before the key's bytes. Sequences that
     // already begin with ESC (modified arrows/editing keys) carry their own
     // modifier parameter and must not be doubled.
-    if mods.alt && scratch[1] != 0x1b {
+    //
+    // AltGr reaches us as Ctrl+Alt together with the printable character it
+    // produced — `@ { } [ ] \ | ~` on many European layouts. That character
+    // is the input, not a Meta chord (#221). A real Ctrl+Alt chord carries a
+    // control character or none.
+    let altgr = mods.alt
+        && mods.ctrl
+        && !named
+        && char::from_u32(u32::from(ev.unicode_char)).is_some_and(|c| !c.is_control());
+    if mods.alt && !altgr && scratch[1] != 0x1b {
         scratch[0] = 0x1b;
         Some(&scratch[..1 + len])
     } else {
@@ -677,6 +672,67 @@ mod tests {
         assert_eq!(
             decode(key(VK_RIGHT, 0, LEFT_ALT | SHIFT)),
             Some(b"\x1b[1;4C".to_vec())
+        );
+    }
+
+    /// #192: every function key decodes — F5–F12 used to panic — and
+    /// carries modifiers the way the editing keys do.
+    #[test]
+    fn function_keys_decode_with_and_without_modifiers() {
+        let expected: [(u16, &[u8]); 12] = [
+            (VK_F1, b"\x1bOP"),
+            (VK_F2, b"\x1bOQ"),
+            (VK_F3, b"\x1bOR"),
+            (VK_F4, b"\x1bOS"),
+            (VK_F5, b"\x1b[15~"),
+            (VK_F6, b"\x1b[17~"),
+            (VK_F7, b"\x1b[18~"),
+            (VK_F8, b"\x1b[19~"),
+            (VK_F9, b"\x1b[20~"),
+            (VK_F10, b"\x1b[21~"),
+            (VK_F11, b"\x1b[23~"),
+            (VK_F12, b"\x1b[24~"),
+        ];
+        for (vk, bytes) in expected {
+            assert_eq!(decode(key(vk, 0, 0)), Some(bytes.to_vec()), "vk {vk:#x}");
+        }
+        assert_eq!(decode(key(VK_F5, 0, SHIFT)), Some(b"\x1b[15;2~".to_vec()));
+        assert_eq!(
+            decode(key(VK_F12, 0, LEFT_CTRL | LEFT_ALT | SHIFT)),
+            Some(b"\x1b[24;8~".to_vec())
+        );
+    }
+
+    /// #221: AltGr (Ctrl+Alt plus the printable character it produced) types
+    /// that character. A Ctrl+Alt chord without a printable character is
+    /// still a Meta chord.
+    #[test]
+    fn altgr_characters_are_typed_not_meta_prefixed() {
+        for (vk, ch) in [
+            (b'Q' as u16, '@'),
+            (b'7' as u16, '{'),
+            (0xDB, '\\'),
+            (0xDD, '~'),
+        ] {
+            assert_eq!(
+                decode(key(vk, ch as u16, RIGHT_ALT | LEFT_CTRL)),
+                Some(ch.to_string().into_bytes()),
+                "{ch}"
+            );
+        }
+        assert_eq!(
+            decode(key(0, 'ł' as u16, RIGHT_ALT | LEFT_CTRL)),
+            Some("ł".as_bytes().to_vec())
+        );
+        // Ctrl+Alt+A: the character is ^A, so it stays ESC ^A.
+        assert_eq!(
+            decode(key(b'A' as u16, 0x01, LEFT_CTRL | LEFT_ALT)),
+            Some(b"\x1b\x01".to_vec())
+        );
+        // Plain Alt chords are unchanged.
+        assert_eq!(
+            decode(key(b'B' as u16, b'b' as u16, LEFT_ALT)),
+            Some(b"\x1bb".to_vec())
         );
     }
 

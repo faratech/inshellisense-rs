@@ -19,7 +19,7 @@ pub use parser::{CommandToken, ShellFlavor, parse_command, parse_command_for};
 pub use resolver::{ResolveResult, resolve};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Cap for a single on-disk spec file read from a user spec dir (#103).
 const MAX_DISK_SPEC_BYTES: u64 = 16 * 1024 * 1024;
@@ -36,11 +36,84 @@ const _: () = {
 };
 
 enum LazyEntry {
-    /// Byte range (offset, length) within `bundle_buf`.
-    Bundle(usize, usize),
+    /// Byte range (offset, length) within decompressed bundle frame `frame`.
+    Framed {
+        frame: usize,
+        offset: usize,
+        len: usize,
+    },
     /// Standalone allocated bytes (e.g. tests or dynamic specs).
     #[allow(dead_code)]
     Owned(Vec<u8>),
+}
+
+/// The embedded bundle: an index plus independent zstd frames, so a lookup
+/// decompresses only the frame that holds its spec. Decompressing all 78 MB
+/// at every start and keeping it resident cost ~180 ms and ~80 MB per
+/// session (#228). Built by `tools/extractor/bundle.ts`.
+const BUNDLE: &[u8] = include_bytes!("../../specs-data/bundle.bin");
+
+/// Root-level facts first-word completion needs, available without parsing
+/// the spec (#227).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RootMeta {
+    pub names: Vec<String>,
+    pub icon: Option<String>,
+    pub priority: Option<u8>,
+}
+
+impl RootMeta {
+    fn of(spec: &Subcommand) -> Self {
+        Self {
+            names: spec.names.clone(),
+            icon: spec.icon.clone(),
+            priority: spec.priority,
+        }
+    }
+}
+
+/// One compressed frame: where it sits after the index, and its sizes.
+#[derive(serde::Deserialize, Clone, Copy)]
+struct FrameRef(usize, usize, usize);
+
+/// One spec in the index: (frame, offset, length, root names, icon, priority).
+type IndexedSpec = (usize, usize, usize, Vec<String>, Option<String>, Option<u8>);
+
+#[derive(serde::Deserialize)]
+struct BundleIndex {
+    version: u32,
+    frames: Vec<FrameRef>,
+    specs: BTreeMap<String, IndexedSpec>,
+}
+
+/// Decompress one zstd frame whose size is known in advance.
+fn decompress_frame(compressed: &[u8], raw_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw_len);
+    ruzstd::decoding::FrameDecoder::new()
+        .decode_all_to_vec(compressed, &mut out)
+        .ok()?;
+    (out.len() == raw_len).then_some(out)
+}
+
+/// Split the bundle into its index and the frame region.
+fn read_bundle(bundle: &'static [u8]) -> Result<(BundleIndex, &'static [u8]), String> {
+    let header = bundle
+        .strip_prefix(b"ISHBNDL1")
+        .ok_or("not an ISHBNDL1 bundle")?;
+    let word = |at: usize| -> Option<usize> {
+        let bytes: [u8; 4] = header.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes) as usize)
+    };
+    let (Some(index_len), Some(index_raw)) = (word(0), word(4)) else {
+        return Err("truncated header".into());
+    };
+    let index_bytes = header.get(8..8 + index_len).ok_or("truncated index")?;
+    let index = decompress_frame(index_bytes, index_raw).ok_or("corrupt index frame")?;
+    let index: BundleIndex = serde_json::from_slice(&index).map_err(|e| e.to_string())?;
+    if index.version != 1 {
+        return Err(format!("unsupported bundle version {}", index.version));
+    }
+    Ok((index, &header[8 + index_len..]))
 }
 
 #[derive(Default)]
@@ -49,10 +122,17 @@ struct Inner {
     /// specs). Values are boxed so their addresses stay put while the map
     /// rebalances — `get(&self)` returns references into these allocations.
     specs: BTreeMap<String, Box<Subcommand>>,
-    /// Lazy index: key → byte range in `bundle_buf` or owned bytes.
+    /// Lazy index: key → bundle frame range or owned bytes.
     lazy: BTreeMap<String, LazyEntry>,
-    /// Decompressed embedded bundle buffer.
-    bundle_buf: Option<Box<[u8]>>,
+    /// Root metadata of every lazy entry, keyed like `lazy`.
+    roots: BTreeMap<String, RootMeta>,
+    /// Compressed frames of the embedded bundle and where each one lies.
+    frames: Vec<FrameRef>,
+    frame_data: &'static [u8],
+    /// Sorted, deduplicated `names()`, built on first use and dropped by
+    /// any mutation. Rebuilding it cloned and sorted ~3,000 names on every
+    /// first-word keystroke (#233).
+    names: Option<Arc<Vec<String>>>,
     /// Root alias → primary key in `lazy`. A spec's root `names` may list
     /// aliases (`["R", "Rscript"]`), but the bundle is keyed only by the
     /// first, so typing an alias resolved to nothing.
@@ -109,8 +189,11 @@ impl Registry {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Mutable access, which may change the set of names.
     fn inner_mut(&mut self) -> &mut Inner {
-        self.inner.get_mut().unwrap_or_else(|e| e.into_inner())
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        inner.names = None;
+        inner
     }
 
     pub fn new_with_defaults() -> Self {
@@ -159,58 +242,42 @@ impl Registry {
     }
 
     fn load_embedded_lazy(&mut self) {
-        // Decompress the zstd bundle into raw JSON bytes, then scan
-        // the top-level object keys to build a name→bytes index
-        // WITHOUT parsing any Subcommand values. This is the lazy
-        // equivalent of upstream's `loadSpecsSet()` which maps
-        // command names to file paths without loading the files.
-        const BUNDLE_ZST: &[u8] = include_bytes!("../../specs-data/bundle.json.zst");
-        use std::io::Read;
-        let mut decoder = match ruzstd::decoding::StreamingDecoder::new(BUNDLE_ZST) {
-            Ok(d) => d,
+        self.load_bundle(BUNDLE);
+    }
+
+    /// Index a framed bundle. Nothing is decompressed but the index; each
+    /// spec's frame is decompressed when that spec is first looked up. This
+    /// is the lazy equivalent of upstream's `loadSpecsSet()`, which maps
+    /// command names to file paths without loading the files.
+    fn load_bundle(&mut self, bundle: &'static [u8]) {
+        let (index, frame_data) = match read_bundle(bundle) {
+            Ok(parts) => parts,
             Err(e) => {
-                eprintln!("is: failed to start zstd decoder: {}", e);
+                eprintln!("is: failed to read the spec bundle: {e}");
                 return;
             }
         };
-        let mut decoded = Vec::with_capacity(80 * 1024 * 1024);
-        if let Err(e) = decoder.read_to_end(&mut decoded) {
-            eprintln!("is: failed to decode spec bundle: {}", e);
-            return;
-        }
-
-        // Parse the top-level JSON object as a map of RawValue —
-        // this scans keys but does NOT deserialize the nested spec
-        // objects. Each value is kept as raw JSON bytes for lazy
-        // deserialization on first get().
-        // Parse the top-level JSON object as a map of RawValue —
-        // this scans keys but does NOT deserialize the nested spec
-        // objects. Each value is kept as raw JSON bytes for lazy
-        // deserialization on first get().
-        let map: BTreeMap<&str, &serde_json::value::RawValue> =
-            match serde_json::from_slice(&decoded) {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("is: failed to index spec bundle: {}", e);
-                    return;
-                }
-            };
-        let buf_start = decoded.as_ptr() as usize;
         let inner = self.inner_mut();
-        for (key, raw) in map {
-            let raw_str = raw.get();
-            let offset = raw_str.as_ptr() as usize - buf_start;
-            let len = raw_str.len();
-            for alias in probe_names(raw_str.as_bytes()).into_iter().skip(1) {
-                if alias != key {
-                    inner.aliases.insert(alias, key.to_string());
+        inner.frames = index.frames;
+        inner.frame_data = frame_data;
+        for (key, (frame, offset, len, names, icon, priority)) in index.specs {
+            for alias in names.iter().skip(1) {
+                if *alias != key {
+                    inner.aliases.insert(alias.clone(), key.clone());
                 }
             }
+            inner.roots.insert(
+                key.clone(),
+                RootMeta {
+                    names,
+                    icon,
+                    priority,
+                },
+            );
             inner
                 .lazy
-                .insert(key.to_string(), LazyEntry::Bundle(offset, len));
+                .insert(key, LazyEntry::Framed { frame, offset, len });
         }
-        inner.bundle_buf = Some(decoded.into_boxed_slice());
     }
 
     fn load_configured_json_dirs(&mut self) {
@@ -357,10 +424,16 @@ impl Registry {
                 inner.specs.insert(name.to_string(), spec);
             } else {
                 let entry = inner.lazy.remove(&key)?;
+                inner.roots.remove(&key);
                 let spec_res = match entry {
-                    LazyEntry::Bundle(offset, len) => {
-                        let buf = inner.bundle_buf.as_deref()?;
-                        serde_json::from_slice::<Subcommand>(&buf[offset..offset + len])
+                    LazyEntry::Framed { frame, offset, len } => {
+                        let FrameRef(start, compressed, raw) = *inner.frames.get(frame)?;
+                        let bytes = inner.frame_data.get(start..start + compressed)?;
+                        let Some(decoded) = decompress_frame(bytes, raw) else {
+                            eprintln!("is: corrupt spec bundle frame {frame}");
+                            return None;
+                        };
+                        serde_json::from_slice::<Subcommand>(decoded.get(offset..offset + len)?)
                     }
                     LazyEntry::Owned(ref bytes) => serde_json::from_slice::<Subcommand>(bytes),
                 };
@@ -406,7 +479,15 @@ impl Registry {
 
     /// Returns all registered names (both parsed and lazy).
     pub fn names(&self) -> Vec<String> {
-        let inner = self.lock();
+        self.names_shared().as_ref().clone()
+    }
+
+    /// `names()` without copying: shared and cached until the next mutation.
+    pub fn names_shared(&self) -> Arc<Vec<String>> {
+        let mut inner = self.lock();
+        if let Some(names) = &inner.names {
+            return names.clone();
+        }
         let mut names: Vec<String> = inner.specs.keys().cloned().collect();
         names.extend(inner.lazy.keys().cloned());
         names.extend(inner.aliases.keys().cloned());
@@ -415,7 +496,52 @@ impl Registry {
         }
         names.sort();
         names.dedup();
+        let names = Arc::new(names);
+        inner.names = Some(names.clone());
         names
+    }
+
+    /// Root names, icon and priority of command `name`, without parsing its
+    /// spec or probing a coreutils binary. First-word completion only needs
+    /// these, and fetching each match with `get()` parsed every spec that
+    /// shared the typed prefix (#227).
+    pub fn root_meta(&self, name: &str) -> Option<RootMeta> {
+        let inner = self.lock();
+        // Same precedence as `get()`: a key of its own beats an alias
+        // (`hub` lists `git` as an alias, but `git` is its own spec).
+        let lookup = |key: &str| {
+            if let Some(spec) = inner.specs.get(key) {
+                return Some(RootMeta::of(spec));
+            }
+            if let Some(meta) = inner.roots.get(key) {
+                return Some(meta.clone());
+            }
+            match inner.lazy.get(key) {
+                Some(LazyEntry::Owned(bytes)) => {
+                    let names = probe_names(bytes);
+                    Some(RootMeta {
+                        names: if names.is_empty() {
+                            vec![key.to_string()]
+                        } else {
+                            names
+                        },
+                        ..Default::default()
+                    })
+                }
+                _ => None,
+            }
+        };
+        lookup(name)
+            .or_else(|| inner.aliases.get(name).and_then(|primary| lookup(primary)))
+            .or_else(|| {
+                inner
+                    .coreutils
+                    .filter(|cu| cu.provides(name))
+                    .map(|_| RootMeta {
+                        names: vec![name.to_string()],
+                        ..Default::default()
+                    })
+            })
     }
 
     pub fn len(&self) -> usize {
@@ -475,6 +601,57 @@ mod tests {
             );
         }
         reg
+    }
+
+    /// #228: every index entry points inside its frame at one JSON value,
+    /// and each frame decompresses to its declared size.
+    #[test]
+    fn embedded_bundle_index_and_frames_are_consistent() {
+        let (index, frames) = read_bundle(BUNDLE).unwrap();
+        assert!(index.specs.len() > 1000);
+        let decoded: Vec<Vec<u8>> = index
+            .frames
+            .iter()
+            .map(|&FrameRef(start, compressed, raw)| {
+                decompress_frame(&frames[start..start + compressed], raw).unwrap()
+            })
+            .collect();
+        for (key, (frame, offset, len, names, _, _)) in &index.specs {
+            let bytes = &decoded[*frame][*offset..offset + len];
+            let raw: &serde_json::value::RawValue =
+                serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert!(raw.get().starts_with('{'), "{key}");
+            assert!(!names.is_empty(), "{key}");
+        }
+    }
+
+    /// #227: root metadata from the index matches the parsed spec, aliases
+    /// included, and answering it parses nothing.
+    #[test]
+    fn root_meta_matches_the_parsed_spec_without_parsing_it() {
+        let mut reg = Registry::default();
+        reg.load_embedded_lazy();
+        for name in ["git", "esbuild", "R", "Rscript"] {
+            let meta = reg.root_meta(name).unwrap();
+            assert!(!reg.lock().specs.contains_key(name), "{name} was parsed");
+            let spec = reg.get(name).unwrap();
+            assert_eq!(meta, RootMeta::of(spec), "{name}");
+        }
+        assert!(reg.root_meta("no-such-command").is_none());
+        assert!(reg.root_meta("esbuild").unwrap().icon.is_some());
+    }
+
+    /// The cached name list follows every mutation.
+    #[test]
+    fn shared_names_are_rebuilt_after_a_mutation() {
+        let mut reg = lazy_registry(3);
+        let before = reg.names_shared();
+        assert!(Arc::ptr_eq(&before, &reg.names_shared()));
+        reg.insert(Subcommand::new("added"));
+        let after = reg.names_shared();
+        assert!(after.contains(&"added".to_string()));
+        assert!(!before.contains(&"added".to_string()));
+        assert_eq!(reg.names(), *after);
     }
 
     #[test]

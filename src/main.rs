@@ -104,7 +104,12 @@ pub fn main() -> Result<()> {
                 return Ok(());
             }
             let init_opts = parse_init_args(&rest, shell)?;
-            let target = init_opts.shell.unwrap_or(Shell::Bash);
+            // No shell named: the one we are running in. A bash default
+            // meant `is init --install-rc`, which `is doctor` recommends,
+            // edited ~/.bashrc for zsh and fish users (#219).
+            let target = init_opts
+                .shell
+                .unwrap_or_else(inshellisense_rs::shell::detect);
             resources::unpack()?;
             if init_opts.install_rc {
                 shell_init::install_rc(target)
@@ -588,6 +593,7 @@ Usage: is init [OPTIONS] [SHELL]
 
 Arguments:
   [SHELL]              Target shell: bash, zsh, fish, pwsh, powershell, xonsh, nu
+                       (default: the current shell)
 
 Options:
   --install-rc         Install the init snippet into the user's shell rc file

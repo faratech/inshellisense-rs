@@ -789,3 +789,27 @@ fn ordinary_config_files_keep_their_precedence() {
     }
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// #219: `is init --install-rc` without a shell targets the current shell,
+/// not bash. `is doctor` recommends exactly this command.
+#[cfg(unix)]
+#[test]
+fn init_install_rc_without_a_shell_uses_the_current_shell() {
+    let home = temp_dir("init-default-shell");
+    let out = isolated_cmd(&home)
+        .env("SHELL", "/usr/bin/zsh")
+        .env_remove("BASH_VERSION")
+        .env_remove("ZSH_VERSION")
+        .env_remove("FISH_VERSION")
+        .args(["init", "--install-rc"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(home.join(".zshrc").exists());
+    assert!(!home.join(".bashrc").exists());
+    let _ = std::fs::remove_dir_all(home);
+}

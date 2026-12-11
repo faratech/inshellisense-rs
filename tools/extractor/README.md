@@ -21,6 +21,19 @@ npm run extract
 Defaults: `SRC=/tmp/withfig-autocomplete/src` and
 `OUT=../../specs-data` (relative to this directory).
 
+## Bundling
+
+The binary embeds `specs-data/bundle.bin`, built from one JSON object of
+registry key → spec:
+
+```
+npm run bundle -- path/to/bundle.json[.zst] [../../specs-data/bundle.bin]
+```
+
+It writes an index plus independent ~8 MiB zstd frames, so the runtime
+decompresses only the frame holding a spec when that spec is first used. The
+file layout is documented at the top of `bundle.ts`.
+
 ## What it does
 
 For each `.ts` file in `SRC`, ts-morph parses the default export and

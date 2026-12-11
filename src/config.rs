@@ -171,6 +171,33 @@ struct PartialKeyBinding {
 }
 
 impl PartialConfig {
+    /// Bindings this file sets that no input can ever match.
+    fn unusable_bindings(&self) -> Vec<String> {
+        let bindings = [
+            ("next_suggestion", &self.bindings.next_suggestion),
+            ("previous_suggestion", &self.bindings.previous_suggestion),
+            ("accept_suggestion", &self.bindings.accept_suggestion),
+            ("dismiss_suggestions", &self.bindings.dismiss_suggestions),
+        ];
+        let mut out = Vec::new();
+        for (name, binding) in bindings {
+            let Some(binding) = binding else { continue };
+            let Some(key) = &binding.key else { continue };
+            let resolved = KeyBinding {
+                key: key.clone(),
+                shift: binding.shift.unwrap_or(false),
+                control: binding.control.unwrap_or(false),
+            };
+            if !resolved.can_match() {
+                out.push(format!(
+                    "bindings.{name} (key `{key}`, shift = {}, control = {}) can never match a key press",
+                    resolved.shift, resolved.control
+                ));
+            }
+        }
+        out
+    }
+
     /// Fully-qualified names of every key the schema does not define.
     fn unknown_keys(&self) -> Vec<String> {
         let mut out: Vec<String> = self.unknown.keys().cloned().collect();
@@ -242,8 +269,61 @@ impl KeyBinding {
         self.matches_plain(bytes)
     }
 
+    /// Named keys match case-insensitively: `"Tab"` and `"PageUp"`-style
+    /// spellings are what people write, and an exact-case match turned them
+    /// into bindings that never fired (#218). A single character is a
+    /// literal and keeps its case.
+    fn key_name(&self) -> std::borrow::Cow<'_, str> {
+        if self.key.chars().nth(1).is_some() {
+            std::borrow::Cow::Owned(self.key.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(&self.key)
+        }
+    }
+
+    /// Can any input match this binding? Used to report bindings that
+    /// silently replace a default with something that never fires.
+    pub fn can_match(&self) -> bool {
+        let key = self.key_name();
+        let single_char = {
+            let mut chars = key.chars();
+            matches!((chars.next(), chars.next()), (Some(_), None))
+        };
+        if !self.shift && !self.control {
+            return single_char
+                || matches!(
+                    key.as_ref(),
+                    "up" | "down"
+                        | "right"
+                        | "left"
+                        | "home"
+                        | "end"
+                        | "tab"
+                        | "escape"
+                        | "esc"
+                        | "return"
+                        | "enter"
+                        | "backspace"
+                        | "space"
+                );
+        }
+        match key.as_ref() {
+            "up" | "down" | "right" | "left" | "home" | "end" => true,
+            "tab" => self.shift && !self.control,
+            _ if single_char => {
+                let c = key.chars().next().unwrap_or_default();
+                if self.control {
+                    !self.shift && c.is_ascii_alphabetic()
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn matches_plain(&self, bytes: &[u8]) -> bool {
-        match self.key.as_str() {
+        match self.key_name().as_ref() {
             "up" => bytes == b"\x1b[A" || bytes == b"\x1bOA",
             "down" => bytes == b"\x1b[B" || bytes == b"\x1bOB",
             "right" => bytes == b"\x1b[C" || bytes == b"\x1bOC",
@@ -276,7 +356,7 @@ impl KeyBinding {
     fn matches_modified(&self, bytes: &[u8]) -> bool {
         let code = 1 + if self.shift { 1 } else { 0 } + if self.control { 4 } else { 0 };
         let csi = |fin: char| format!("\x1b[1;{code}{fin}").into_bytes();
-        match self.key.as_str() {
+        match self.key_name().as_ref() {
             "up" => bytes == csi('A'),
             "down" => bytes == csi('B'),
             "right" => bytes == csi('C'),
@@ -404,12 +484,20 @@ pub fn diagnose() -> Vec<String> {
             }
         };
         match toml::from_str::<PartialConfig>(&text) {
-            Ok(parsed) => problems.extend(
-                parsed
-                    .unknown_keys()
-                    .into_iter()
-                    .map(|key| format!("{}: unknown key `{key}`", path.display())),
-            ),
+            Ok(parsed) => {
+                problems.extend(
+                    parsed
+                        .unknown_keys()
+                        .into_iter()
+                        .map(|key| format!("{}: unknown key `{key}`", path.display())),
+                );
+                problems.extend(
+                    parsed
+                        .unusable_bindings()
+                        .into_iter()
+                        .map(|problem| format!("{}: {problem}", path.display())),
+                );
+            }
             Err(e) => problems.push(format!("{}: invalid TOML ({e})", path.display())),
         }
     }
@@ -430,23 +518,43 @@ fn read_config_text(path: &Path) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// Print a config warning the first time it occurs in this process. The
+/// config is loaded more than once per session — the second time from the
+/// registry thread, after the terminal is in raw mode — and repeating the
+/// warning there scribbled it into the live session (#218).
+fn warn_once(message: String) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&message) {
+        eprintln!("{message}");
+        seen.push(message);
+    }
+}
+
 fn try_load(path: &Path) -> Option<PartialConfig> {
     match read_config_text(path) {
         Ok(text) => match toml::from_str::<PartialConfig>(&text) {
             Ok(c) => {
                 for key in c.unknown_keys() {
-                    eprintln!("is: {}: unknown config key `{}`", path.display(), key);
+                    warn_once(format!(
+                        "is: {}: unknown config key `{}`",
+                        path.display(),
+                        key
+                    ));
+                }
+                for problem in c.unusable_bindings() {
+                    warn_once(format!("is: {}: {problem}", path.display()));
                 }
                 Some(c)
             }
             Err(e) => {
-                eprintln!("is: {} is invalid TOML: {}", path.display(), e);
+                warn_once(format!("is: {} is invalid TOML: {}", path.display(), e));
                 None
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            eprintln!("is: failed to read {}: {}", path.display(), e);
+            warn_once(format!("is: failed to read {}: {}", path.display(), e));
             None
         }
     }
@@ -522,6 +630,45 @@ fn merge_key(base: &mut KeyBinding, override_: Option<PartialKeyBinding>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #218: named keys match whatever case they are written in; a single
+    /// character stays a literal.
+    #[test]
+    fn key_names_are_case_insensitive_and_unusable_ones_are_reported() {
+        for name in ["tab", "Tab", "TAB"] {
+            assert!(KeyBinding::new(name).matches(b"\t"), "{name}");
+        }
+        assert!(KeyBinding::new("Down").matches(b"\x1b[B"));
+        let backtab = KeyBinding {
+            key: "Tab".into(),
+            shift: true,
+            control: false,
+        };
+        assert!(backtab.matches(b"\x1b[Z"));
+        assert!(KeyBinding::new("A").matches(b"A"));
+        assert!(!KeyBinding::new("A").matches(b"a"));
+
+        for usable in ["Tab", "end", "x", "?"] {
+            assert!(KeyBinding::new(usable).can_match(), "{usable}");
+        }
+        for unusable in ["pageup", "delete", "f1"] {
+            assert!(!KeyBinding::new(unusable).can_match(), "{unusable}");
+        }
+        let ctrl_space = KeyBinding {
+            key: "space".into(),
+            shift: false,
+            control: true,
+        };
+        assert!(!ctrl_space.can_match());
+
+        let parsed: PartialConfig = toml::from_str(
+            "[bindings.accept_suggestion]\nkey = \"pageup\"\n[bindings.next_suggestion]\nkey = \"Down\"\n",
+        )
+        .unwrap();
+        let problems = parsed.unusable_bindings();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].starts_with("bindings.accept_suggestion"));
+    }
 
     #[test]
     fn config_reads_reject_oversized_inputs_and_preserve_read_errors() {

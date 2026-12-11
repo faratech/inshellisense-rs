@@ -88,6 +88,17 @@ impl Scanner {
         let mut i = 0;
         let needle = b"\x1b]6973;";
         while i < input.len() {
+            // Both sequences start with ESC: copy everything up to the next
+            // one in bulk instead of testing each byte (#233).
+            if input[i] != ESC {
+                let run = input[i..]
+                    .iter()
+                    .position(|&b| b == ESC)
+                    .unwrap_or(input.len() - i);
+                out.extend_from_slice(&input[i..i + run]);
+                i += run;
+                continue;
+            }
             // Strip Win32 input mode sequence (CSI ?9001h).
             if i + WIN32_INPUT_MODE.len() <= input.len()
                 && &input[i..i + WIN32_INPUT_MODE.len()] == WIN32_INPUT_MODE
@@ -165,6 +176,8 @@ fn parse_payload(s: &str) -> Option<IsEvent> {
         "PS" => Some(IsEvent::PromptStart),
         "PE" => Some(IsEvent::PromptEnd),
         "CWD" => Some(IsEvent::Cwd(unescape(rest))),
+        // A path the sender could not escape (cmd.exe's `$P`), taken as is.
+        "CWDRAW" => Some(IsEvent::Cwd(rest.to_string())),
         _ => None,
     }
 }
@@ -228,6 +241,31 @@ mod tests {
         assert!(matches!(events[1], IsEvent::PromptEnd));
     }
 
+    /// Bulk copying between ESC bytes gives the same result as feeding the
+    /// stream one byte at a time, markers and partial sequences included.
+    #[test]
+    fn scan_is_independent_of_chunking() {
+        let stream = b"plain \x1b[1mbold\x1b[0m\x1b]6973;PS\x07> \x1b]6973;CWD;/tmp/caf\xc3\xa9\x1b\\\x1b[?9001hls\x1b]6973;PE\x07 tail\x1b";
+        let (whole, whole_events) = Scanner::new().scan(stream);
+        let mut scanner = Scanner::new();
+        let mut bytes = Vec::new();
+        let mut events = Vec::new();
+        for b in stream {
+            let (out, ev) = scanner.scan(std::slice::from_ref(b));
+            bytes.extend(out);
+            events.extend(ev);
+        }
+        assert_eq!(bytes, whole);
+        assert_eq!(format!("{events:?}"), format!("{whole_events:?}"));
+        assert_eq!(
+            whole,
+            b"plain \x1b[1mbold\x1b[0m> ls tail".as_slice(),
+            "{:?}",
+            String::from_utf8_lossy(&whole)
+        );
+        assert_eq!(whole_events.len(), 3);
+    }
+
     #[test]
     fn scan_parses_cwd() {
         let input = b"\x1b]6973;CWD;/home/user\x07";
@@ -236,6 +274,21 @@ mod tests {
         match &events[0] {
             IsEvent::Cwd(s) => assert_eq!(s, "/home/user"),
             _ => panic!("expected Cwd"),
+        }
+    }
+
+    /// #225: cmd reports its cwd unescaped. Under the CWDRAW tag backslash
+    /// sequences that look like escapes stay literal.
+    #[test]
+    fn raw_cwd_is_not_unescaped() {
+        for path in [r"C:\proj\x64\Release", r"\\server\share\dir", r"C:\a;b"] {
+            let input = format!("\x1b]6973;CWDRAW;{path}\x07");
+            let (out, events) = scan(input.as_bytes());
+            assert!(out.is_empty());
+            match &events[..] {
+                [IsEvent::Cwd(cwd)] => assert_eq!(cwd, path),
+                other => panic!("{other:?}"),
+            }
         }
     }
 

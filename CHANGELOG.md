@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Resolves the December 2026 audit tracked in GitHub issues #211 through #234,
+plus #158, #159, #192 and #193 from the previous backlog.
+
+### Fixed
+- A popup drawn above the prompt repaints the output it covered when it
+  closes instead of erasing it (#211).
+- `"args": []` in a spec no longer becomes a phantom required argument, which
+  corrupted every cached coreutils spec from its second load (#212).
+- Completions no longer appear inside REPLs, `cat` or typeahead while a
+  command runs in a shell whose prompt markers work (#213).
+- A panic while computing suggestions costs that request, not the session and
+  the wrapped shell (#214).
+- Input the shell is not reading yet is queued instead of dropped (#158); keys
+  and paste markers split across reads are reassembled (#159).
+- Ghost text accepts SS3 Right/End from application-cursor terminals (#193).
+- zsh history is unmetafied; a history file over 16 MiB keeps its newest
+  entries instead of loading none (#215, #217).
+- The alias probe keeps its output when an rc file backgrounds a process and
+  no longer starts a nested `is start` (#216).
+- Key names are case-insensitive, bindings no key can produce are reported,
+  and config warnings print once (#218). `is init` without a shell targets
+  the current one (#219).
+- The zsh integration loads once — a second load made `zle-line-init`
+  recurse on every prompt — and the user's `.zshrc` runs with their own
+  `ZDOTDIR` (#220, #223). Generated init files name their shell (#222).
+- Bash no longer loads the vendored bash-preexec, which stripped
+  `ignorespace` from `HISTCONTROL`; a prompt forks nothing (was 5) (#224).
+- Windows: F5–F12 no longer panic, AltGr characters are typed rather than
+  sent as Meta chords, and cmd's cwd is not mangled by escape decoding
+  (#192, #221, #225).
+- The Unix PTY child does nothing but exec after fork, so it cannot
+  deadlock on a lock another thread held (#234).
+
+### Performance
+- The event loop is woken when suggestions, the engine or aliases are ready
+  and on resize and child exit: keystroke-to-paint 50 ms -> under 1 ms, idle
+  wakeups 20/s -> 1/s on Unix (#226).
+- The spec bundle is stored as an index plus independent zstd frames and
+  decompressed per spec on first use; first-word completion reads only the
+  index. A wrapped shell's idle memory is ~5 MB (was ~82 MB) and
+  `is complete 'git ch'` takes ~20 ms (was ~180 ms) (#227, #228). The first
+  lookup of each spec now costs one frame decompression (~15 ms).
+- Uncached script generators run once per token instead of on every
+  keystroke; directory listings are reused while unchanged; the `history`
+  template uses the loaded snapshot and history reloads off the event loop
+  (#229, #231, #232).
+- Faster spec parsing, option merging, OSC scanning, prefix matching and
+  generator reaping; bracketed paste is forwarded in one write (#230, #233).
+
+### Changed
+- `specs-data/bundle.bin` replaces `bundle.json.zst`; it is built by
+  `tools/extractor/bundle.ts` (`npm run bundle`).
+
 ## [0.0.9] - 2026-11-22
 
 Closes the gaps found in the tested Microsoft inshellisense 0.1.0 cases and

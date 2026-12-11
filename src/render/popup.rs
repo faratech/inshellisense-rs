@@ -165,6 +165,10 @@ pub struct PopupRenderer {
     last_direction: Direction,
     last_gap_rows: u16,
     last_signature: Option<u64>,
+    /// What the screen held under each drawn row, repainted by `clear`.
+    /// Erasing alone wiped earlier output whenever the popup sat above the
+    /// prompt (#211).
+    underlay: Vec<Vec<u8>>,
 }
 
 impl PopupRenderer {
@@ -191,6 +195,7 @@ impl PopupRenderer {
             last_direction: Direction::Below,
             last_gap_rows: 0,
             last_signature: None,
+            underlay: Vec::new(),
         }
     }
 
@@ -560,8 +565,12 @@ impl PopupRenderer {
                 }
             }
         }
+        let underlay = std::mem::take(&mut self.underlay);
         for i in 0..rows {
             out.write_all(b"\x1b[2K")?;
+            if let Some(row) = underlay.get(usize::from(i)) {
+                out.write_all(row)?;
+            }
             if i + 1 < rows {
                 out.write_all(b"\x1b[E")?;
             }
@@ -572,6 +581,25 @@ impl PopupRenderer {
         self.last_drawn_rows = 0;
         self.last_signature = None;
         Ok(())
+    }
+
+    /// Screen rows the visible popup occupies, as `(first, count)`, for a
+    /// cursor on `cursor_row`.
+    pub fn covered_rows(&self, cursor_row: u16) -> Option<(u16, u16)> {
+        let count = self.last_drawn_rows;
+        if count == 0 {
+            return None;
+        }
+        let first = match self.last_direction {
+            Direction::Below => cursor_row.checked_add(self.last_gap_rows)?.checked_add(1)?,
+            Direction::Above => cursor_row.checked_sub(self.last_gap_rows.checked_add(count)?)?,
+        };
+        Some((first, count))
+    }
+
+    /// Record what lies under the drawn rows, one entry per covered row.
+    pub fn set_underlay(&mut self, rows: Vec<Vec<u8>>) {
+        self.underlay = rows;
     }
 
     pub fn is_visible(&self) -> bool {
@@ -1086,6 +1114,108 @@ mod tests {
         assert!(!rounded.is_empty());
         assert!(rounded[0].contains("╭"));
         assert!(rounded.last().unwrap().contains("╰"));
+    }
+
+    /// #211: a popup drawn above the prompt sits on earlier output. Clearing
+    /// it must put that output back — text and colors — not blank the rows.
+    #[test]
+    fn clearing_a_popup_repaints_the_output_it_covered() {
+        use crate::term::TermTracker;
+        let mut paint = Vec::new();
+        for i in 1..=11 {
+            paint.extend_from_slice(
+                format!("out \x1b[1;31mred\x1b[0m \x1b[44mblue\x1b[0m 日本 {i}\r\n").as_bytes(),
+            );
+        }
+        paint.extend_from_slice(b"> git ");
+        let mut screen = vt100::Parser::new(12, 60, 0);
+        screen.process(&paint);
+        let mut tracker = TermTracker::new(12, 60);
+        tracker.feed(&paint, &[]);
+        let before = screen.screen().clone();
+        let suggestions: Vec<_> = ["add", "branch", "checkout"]
+            .iter()
+            .map(|name| mk(name, "does things", SuggestionType::Subcommand))
+            .collect();
+        let vt = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes)
+                .replace("\x1b[s", "\x1b7")
+                .replace("\x1b[u", "\x1b8")
+        };
+        for direction in [Direction::Above, Direction::Below] {
+            let (cursor, available) = match direction {
+                Direction::Above => (11, 11),
+                // Prompt moved up so there is room below.
+                Direction::Below => (0, 11),
+            };
+            let mut screen = vt100::Parser::new(12, 60, 0);
+            let mut tracker = TermTracker::new(12, 60);
+            let paint = match direction {
+                Direction::Above => paint.clone(),
+                Direction::Below => {
+                    let mut below = b"> git \r\n".to_vec();
+                    below.extend_from_slice(&paint[..paint.len() - 6]);
+                    below.extend_from_slice(b"\x1b[1;7H");
+                    below
+                }
+            };
+            screen.process(&paint);
+            tracker.feed(&paint, &[]);
+            let before = screen.screen().clone();
+            assert_eq!(tracker.state().cursor_row, cursor);
+            let mut renderer = PopupRenderer::new(5, IconSet::Emoji);
+            let mut bytes = Vec::new();
+            renderer
+                .draw_full_with_rows(&mut bytes, &suggestions, 0, direction, 6, 60, available)
+                .unwrap();
+            let (first, count) = renderer.covered_rows(cursor).unwrap();
+            renderer.set_underlay(
+                (first..first + count)
+                    .map(|r| tracker.row_ansi(r))
+                    .collect(),
+            );
+            screen.process(vt(&bytes).as_bytes());
+            assert_ne!(
+                screen.screen().contents(),
+                before.contents(),
+                "{direction:?}"
+            );
+            bytes.clear();
+            renderer.clear(&mut bytes).unwrap();
+            screen.process(vt(&bytes).as_bytes());
+            assert_eq!(
+                screen.screen().contents(),
+                before.contents(),
+                "{direction:?}"
+            );
+            for row in 0..12 {
+                for col in 0..60 {
+                    let (a, b) = (
+                        screen.screen().cell(row, col).unwrap(),
+                        before.cell(row, col).unwrap(),
+                    );
+                    assert_eq!(
+                        (a.contents(), a.fgcolor(), a.bgcolor(), a.bold()),
+                        (b.contents(), b.fgcolor(), b.bgcolor(), b.bold()),
+                        "{direction:?} cell ({row},{col})"
+                    );
+                }
+            }
+            assert_eq!(screen.screen().cursor_position(), before.cursor_position());
+        }
+        // Without an underlay the old behavior is kept: rows are erased.
+        let mut renderer = PopupRenderer::new(5, IconSet::Emoji);
+        let mut bytes = Vec::new();
+        renderer
+            .draw_full_with_rows(&mut bytes, &suggestions, 0, Direction::Above, 6, 60, 11)
+            .unwrap();
+        bytes.clear();
+        renderer.clear(&mut bytes).unwrap();
+        let mut erased = vt100::Parser::new(12, 60, 0);
+        erased.process(&paint);
+        erased.process(vt(&bytes).as_bytes());
+        assert_ne!(erased.screen().contents(), before.contents());
+        let _ = tracker;
     }
 
     #[test]

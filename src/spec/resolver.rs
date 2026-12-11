@@ -684,12 +684,12 @@ fn opts_eq(a: &Opt, b: &Opt) -> bool {
 }
 
 fn merged_options<'a>(persistent: &[&'a Opt], local: &'a [Opt]) -> Vec<&'a Opt> {
+    // A set of name lists, not a scan of everything merged so far: that was
+    // quadratic per keystroke on large option lists (webpack: 957) (#233).
+    let mut seen: std::collections::HashSet<&[String]> =
+        persistent.iter().map(|o| o.names.as_slice()).collect();
     let mut out: Vec<&Opt> = persistent.to_vec();
-    for o in local {
-        if !out.iter().any(|p| opts_eq(p, o)) {
-            out.push(o);
-        }
-    }
+    out.extend(local.iter().filter(|o| seen.insert(o.names.as_slice())));
     out
 }
 
@@ -705,6 +705,32 @@ fn visible_options<'a>(ctx: &Ctx<'a>, local: &'a [Opt]) -> Vec<&'a Opt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Persistent options come first; a local option is added unless its
+    /// name list was already merged, and the first of two equal local
+    /// options wins.
+    #[test]
+    fn merged_options_keeps_the_first_of_each_name_list() {
+        let opt = |names: &[&str], description: &str| Opt {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            description: Some(description.into()),
+            ..Default::default()
+        };
+        let persistent = [opt(&["-v", "--verbose"], "parent")];
+        let local = [
+            opt(&["-v", "--verbose"], "child"),
+            opt(&["-f"], "first"),
+            opt(&["-f"], "second"),
+            opt(&["-g"], "other"),
+        ];
+        let persistent: Vec<&Opt> = persistent.iter().collect();
+        let merged = merged_options(&persistent, &local);
+        let got: Vec<_> = merged
+            .iter()
+            .map(|o| o.description.as_deref().unwrap())
+            .collect();
+        assert_eq!(got, ["parent", "first", "other"]);
+    }
     use crate::spec::model::*;
 
     fn make_spec(name: &str, subs: Vec<Subcommand>, opts: Vec<Opt>) -> Subcommand {

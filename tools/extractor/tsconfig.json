@@ -7,5 +7,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["extract.ts", "test/**/*.ts"]
+  "include": ["extract.ts", "bundle.ts", "test/**/*.ts"]
 }

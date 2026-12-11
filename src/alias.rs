@@ -82,29 +82,54 @@ fn capture_stdout(program: &str, args: &[&str], timeout: Duration) -> Option<Str
             .read_to_end(&mut buf);
         let _ = tx.send((read.is_ok() && buf.len() as u64 <= MAX_ALIAS_OUTPUT).then_some(buf));
     });
-    match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
-        Ok(Some(bytes)) => {
-            // Output is complete (stdout closed) but the shell may linger —
-            // an rc file can background a long-lived process. The unbounded
-            // wait() that used to sit here hung startup forever (#93); give
-            // the child the remainder of the original budget (#140).
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) => {
-                        if start.elapsed() >= timeout {
-                            abandon(&mut child);
-                            break;
+    let deadline = start + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            abandon(&mut child);
+            return None;
+        }
+        match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(Some(bytes)) => {
+                // Output is complete (stdout closed) but the shell may linger —
+                // an rc file can background a long-lived process. The unbounded
+                // wait() that used to sit here hung startup forever (#93); give
+                // the child the remainder of the original budget (#140).
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => {
+                            if start.elapsed() >= timeout {
+                                abandon(&mut child);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
                         }
-                        thread::sleep(Duration::from_millis(5));
                     }
                 }
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
             }
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        }
-        Ok(None) | Err(_) => {
-            abandon(&mut child);
-            None
+            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                abandon(&mut child);
+                return None;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The shell has exited, but something its rc file started in
+                // the background still holds the pipe, so EOF never comes.
+                // Waiting for it cost the whole budget and threw away output
+                // that was already complete (#216). End the process group so
+                // the pipe closes, and keep what was written.
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    abandon(&mut child);
+                    let grace = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(Duration::from_millis(500));
+                    return match rx.recv_timeout(grace) {
+                        Ok(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                        _ => None,
+                    };
+                }
+            }
         }
     }
 }
@@ -243,6 +268,26 @@ fn first_word(s: &str) -> Option<(usize, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #216: an rc file that backgrounds a process keeps the probe's stdout
+    /// open after the shell exits. The output is complete; it must be kept,
+    /// and promptly, rather than discarded at the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn output_survives_a_background_process_holding_the_pipe() {
+        let started = std::time::Instant::now();
+        let out = capture_stdout(
+            "sh",
+            &["-c", "echo \"alias x='y'\"; sleep 30 &"],
+            Duration::from_secs(3),
+        );
+        assert_eq!(out.as_deref(), Some("alias x='y'\n"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 
     /// Run the real alias loader from a process that has a controlling tty.
     /// Ordinary cargo tests have piped stdio, which hid bash's SIGTTIN stop

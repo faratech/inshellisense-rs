@@ -22,7 +22,6 @@ const SHELL_SCRIPTS: &[(&str, &str)] = &[
         "shellIntegration.bash",
         include_str!("../shell/shellIntegration.bash"),
     ),
-    ("bash-preexec.sh", include_str!("../shell/bash-preexec.sh")),
     (
         "shellIntegration-env.zsh",
         include_str!("../shell/shellIntegration-env.zsh"),
@@ -326,8 +325,9 @@ fn init_file_contents(shell: Shell) -> String {
              if [ -n \"${{ISTERM:-}}${{INSH_RS:-}}\" ]; then\n\
              \x20   [ -f '{sd}/shellIntegration.bash' ] && source '{sd}/shellIntegration.bash'\n\
              elif [[ $- == *i* ]] && [ -z \"${{VSCODE_RESOLVING_ENVIRONMENT:-}}\" ] \\\n\
+             \x20    && [ -z \"${{BASH_EXECUTION_STRING:-}}\" ] \\\n\
              \x20    && command -v is >/dev/null 2>&1; then\n\
-             \x20   is start || echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
+             \x20   is start --shell bash || echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
              fi\n",
             sd = quote_posix(&shell_dir)
         ),
@@ -338,7 +338,7 @@ fn init_file_contents(shell: Shell) -> String {
              elif [[ -o interactive ]] && [[ -z \"${{VSCODE_RESOLVING_ENVIRONMENT:-}}\" ]] \\\n\
              \x20    && [[ ${{+ZSH_EXECUTION_STRING}} -eq 0 ]] \\\n\
              \x20    && (( $+commands[is] )); then\n\
-             \x20   is start || echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
+             \x20   is start --shell zsh || echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
              fi\n",
             sd = quote_posix(&shell_dir)
         ),
@@ -347,7 +347,7 @@ fn init_file_contents(shell: Shell) -> String {
              if set -q ISTERM; or set -q INSH_RS\n\
              \x20   test -f '{sd}/shellIntegration.fish'; and source '{sd}/shellIntegration.fish'\n\
              else if status is-interactive; and not set -q VSCODE_RESOLVING_ENVIRONMENT; and command -q is\n\
-             \x20   is start; or echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
+             \x20   is start --shell fish; or echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
              end\n",
             sd = quote_fish(&shell_dir)
         ),
@@ -357,7 +357,8 @@ fn init_file_contents(shell: Shell) -> String {
              if ( $env:ISTERM -or $env:INSH_RS ) {{\n\
              \x20   if ( Test-Path '{sd}/shellIntegration.ps1' -PathType Leaf ) {{ . '{sd}/shellIntegration.ps1' }}\n\
              }} elseif ( [Environment]::UserInteractive -and -not $env:VSCODE_RESOLVING_ENVIRONMENT -and (Get-Command is -ErrorAction SilentlyContinue) ) {{\n\
-             \x20   is start\n\
+             \x20   # One file serves both editions; name ours so `$SHELL` cannot pick another.\n\
+             \x20   is start --shell $(if ( $PSVersionTable.PSEdition -eq 'Core' ) {{ 'pwsh' }} else {{ 'powershell' }})\n\
              \x20   if ( $LASTEXITCODE -ne 0 ) {{ Write-Warning \"inshellisense-rs: 'is start' failed; continuing without suggestions\" }}\n\
              }}\n",
             sd = quote_pwsh(&shell_dir)
@@ -368,7 +369,7 @@ fn init_file_contents(shell: Shell) -> String {
              if os.environ.get('ISTERM') or os.environ.get('INSH_RS'):\n\
              \x20   p'{sd}/shellIntegration.xsh'.exists() and source '{sd}/shellIntegration.xsh'\n\
              elif not os.environ.get('VSCODE_RESOLVING_ENVIRONMENT') and shutil.which('is'):\n\
-             \x20   if subprocess.call(['is', 'start']) != 0:\n\
+             \x20   if subprocess.call(['is', 'start', '--shell', 'xonsh']) != 0:\n\
              \x20       print(\"inshellisense-rs: 'is start' failed; continuing without suggestions\", file=sys.stderr)\n",
             sd = quote_python(&shell_dir)
         ),
@@ -377,7 +378,7 @@ fn init_file_contents(shell: Shell) -> String {
              if ('ISTERM' in $env) or ('INSH_RS' in $env) {{\n\
              \x20   if (\"{sd}/shellIntegration.nu\" | path exists) {{ source \"{sd}/shellIntegration.nu\" }}\n\
              }} else if ('VSCODE_RESOLVING_ENVIRONMENT' not-in $env) and ((which is | length) > 0) {{\n\
-             \x20   ^is start\n\
+             \x20   ^is start --shell nu\n\
              }}\n",
             sd = quote_nu(&shell_dir)
         ),
@@ -425,7 +426,11 @@ fn zsh_dotdir_contents(shell_dir: &str) -> Vec<(&'static str, String)> {
              HISTFILE=\"$USER_ZDOTDIR/.zsh_history\"\n\
          fi\n\
          if [[ -n \"${{USER_ZDOTDIR:-}}\" && -f \"${{USER_ZDOTDIR}}/.zshrc\" ]]; then\n\
-             source \"${{USER_ZDOTDIR}}/.zshrc\"\n\
+             IS_ZDOTDIR=$ZDOTDIR\n\
+             ZDOTDIR=$USER_ZDOTDIR\n\
+             source \"$ZDOTDIR/.zshrc\"\n\
+             USER_ZDOTDIR=$ZDOTDIR\n\
+             ZDOTDIR=$IS_ZDOTDIR\n\
          fi\n\
          if [[ -f '{sd}/shellIntegration-rc.zsh' ]]; then\n\
              source '{sd}/shellIntegration-rc.zsh'\n\
@@ -709,6 +714,218 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// #223: the user's .zshrc runs with its own ZDOTDIR, as their
+    /// .zshenv/.zprofile/.zlogin already do, so `${ZDOTDIR:-$HOME}` paths in
+    /// it resolve to their files; the wrapper's is restored afterwards so a
+    /// login shell still finds the wrapper .zlogin.
+    #[cfg(unix)]
+    #[test]
+    fn generated_zsh_rc_sources_the_user_rc_with_the_user_zdotdir() {
+        use std::process::Command;
+        if Command::new("zsh").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = crate::test_support::unique_temp_dir("rs-zsh-zdotdir");
+        let user = dir.join("user config");
+        fs::create_dir(&user).unwrap();
+        let wrapper = dir.join(".zshrc");
+        fs::write(&wrapper, generated_zsh_file(".zshrc")).unwrap();
+        fs::write(
+            user.join(".zshrc"),
+            "print -r -- \"rc:$ZDOTDIR\" > \"$USER_ZDOTDIR/../seen\"\n",
+        )
+        .unwrap();
+        let output = Command::new("zsh")
+            .args([
+                "-f",
+                "-c",
+                "source \"$1\"; print -r -- \"after:$ZDOTDIR\"",
+                "zsh",
+            ])
+            .arg(&wrapper)
+            .env("ZDOTDIR", &dir)
+            .env("USER_ZDOTDIR", &user)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let seen = fs::read_to_string(dir.join("seen")).unwrap();
+        assert_eq!(seen.trim_end(), format!("rc:{}", user.display()));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim_end(),
+            format!("after:{}", dir.display())
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Read from `pty` into `output` until `done` holds or `timeout_ms`
+    /// passes. Waiting on what the shell prints, not on fixed delays, keeps
+    /// these tests stable when a loaded machine starts the shell slowly.
+    #[cfg(unix)]
+    fn read_until(
+        pty: &crate::platform::UnixPty,
+        output: &mut Vec<u8>,
+        timeout_ms: u64,
+        done: impl Fn(&[u8]) -> bool,
+    ) -> bool {
+        use crate::platform::PtyHandle;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let mut buf = [0u8; 4096];
+        while !done(output) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            if pty.poll(20).0 {
+                let n = pty.read_pty(&mut buf);
+                if n > 0 {
+                    output.extend_from_slice(&buf[..n as usize]);
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    fn occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|window| *window == needle)
+            .count()
+    }
+
+    #[cfg(unix)]
+    const PROMPT_END: &[u8] = b"\x1b]6973;PE\x07";
+
+    /// #224: the bash integration leaves HISTCONTROL alone, adds no
+    /// subshell to a prompt, and runs each element of an array
+    /// PROMPT_COMMAND exactly once.
+    #[cfg(unix)]
+    #[test]
+    fn bash_integration_keeps_histcontrol_and_forks_nothing_per_prompt() {
+        use crate::platform::{PtyHandle, UnixPty, find_on_path};
+        let bash = find_on_path("bash").unwrap();
+        let dir = crate::test_support::unique_temp_dir("rs-bash-integration");
+        let script = dir.join("shellIntegration.bash");
+        fs::write(&script, vendored_script("shellIntegration.bash")).unwrap();
+        // A file per element: each prompt appends one line to each.
+        fs::write(
+            dir.join("rc"),
+            format!(
+                "HISTCONTROL=ignoreboth\n\
+                 PROMPT_COMMAND=('echo x >> \"$HOME/a\"' 'echo x >> \"$HOME/b\"')\n\
+                 source '{}'\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        let home = dir.to_str().unwrap().to_owned();
+        let env = vec![
+            ("HOME".to_owned(), home.clone()),
+            ("HISTFILE".to_owned(), format!("{home}/hist")),
+            ("PS1".to_owned(), "> ".to_owned()),
+        ];
+        let argv = vec![
+            bash.clone(),
+            "--noprofile".to_owned(),
+            "--rcfile".to_owned(),
+            format!("{home}/rc"),
+            "-i".to_owned(),
+        ];
+        let mut pty = UnixPty::spawn(&bash, &argv, &env, 24, 200).unwrap();
+        let mut output = Vec::new();
+        let prompts = |n: usize| move |out: &[u8]| occurrences(out, PROMPT_END) >= n;
+        assert!(
+            read_until(&pty, &mut output, 10_000, prompts(1)),
+            "no first prompt"
+        );
+        for n in 2..=4 {
+            pty.pty_write(b"\r");
+            read_until(&pty, &mut output, 5_000, prompts(n));
+        }
+        pty.pty_write(b"echo \"HC=[$HISTCONTROL]\"\r");
+        read_until(&pty, &mut output, 5_000, prompts(5));
+        // Everything that runs at a prompt, as bash sees it after sourcing.
+        pty.pty_write(
+            b"declare -f __is_precmd __is_update_cwd __is_update_prompt __is_escape_value __is_prompt_cmd_original > \"$HOME/hooks\"\r",
+        );
+        read_until(&pty, &mut output, 5_000, prompts(6));
+        pty.pty_write(b"exit\r");
+        read_until(&pty, &mut output, 1_000, |_| false);
+        pty.close();
+        let _ = pty.try_wait();
+        let text = String::from_utf8_lossy(&output).into_owned();
+        let count = |name: &str| {
+            fs::read_to_string(dir.join(name))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let (a, b) = (count("a"), count("b"));
+        let hooks = fs::read_to_string(dir.join("hooks")).unwrap_or_default();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(text.contains("HC=[ignoreboth]"), "{text:?}");
+        assert!(text.contains("\x1b]6973;PS\x07") && text.contains("\x1b]6973;PE\x07"));
+        assert!(
+            a >= 4 && a == b,
+            "PROMPT_COMMAND elements ran {a} and {b} times"
+        );
+        assert!(hooks.contains("__is_update_cwd"), "{hooks}");
+        // No command substitution, so no subshell, at any prompt.
+        assert!(!hooks.contains("$(") && !hooks.contains('`'), "{hooks}");
+        assert!(!vendored_script("shellIntegration.bash").contains("bash-preexec.sh"));
+    }
+
+    /// #220: sourcing the zsh integration twice — the wrapper .zshrc plus the
+    /// installed init line in the user's ~/.zshrc — must leave one prompt
+    /// hook. The second load used to make zle-line-init call itself.
+    #[cfg(unix)]
+    #[test]
+    fn zsh_integration_sourced_twice_marks_each_prompt_once() {
+        use crate::platform::{PtyHandle, UnixPty, find_on_path};
+        let Some(zsh) = find_on_path("zsh") else {
+            return;
+        };
+        let dir = crate::test_support::unique_temp_dir("rs-zsh-twice");
+        let script = dir.join("shellIntegration-rc.zsh");
+        fs::write(&script, vendored_script("shellIntegration-rc.zsh")).unwrap();
+        fs::write(
+            dir.join(".zshrc"),
+            format!(
+                "source '{0}'\nsource '{0}'\nPROMPT='> '\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        let home = dir.to_str().unwrap().to_owned();
+        let env = vec![
+            ("HOME".to_owned(), home.clone()),
+            ("ZDOTDIR".to_owned(), home.clone()),
+            ("HISTFILE".to_owned(), format!("{home}/hist")),
+        ];
+        let argv = vec![zsh.clone(), "-i".to_owned()];
+        let mut pty = UnixPty::spawn(&zsh, &argv, &env, 24, 80).unwrap();
+        let mut output = Vec::new();
+        let prompts = |n: usize| move |out: &[u8]| occurrences(out, PROMPT_END) >= n;
+        // A recursing hook never emits PromptEnd, so these waits time out
+        // and the assertions below report what was printed instead.
+        if read_until(&pty, &mut output, 10_000, prompts(1)) {
+            for n in 2..=3 {
+                pty.pty_write(b"\r");
+                read_until(&pty, &mut output, 5_000, prompts(n));
+            }
+        }
+        pty.pty_write(b"exit\r");
+        read_until(&pty, &mut output, 1_000, |_| false);
+        pty.close();
+        let _ = pty.try_wait();
+        let text = String::from_utf8_lossy(&output).into_owned();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!text.contains("maximum nested function level"), "{text:?}");
+        let starts = text.matches("\x1b]6973;PS\x07").count();
+        let ends = text.matches("\x1b]6973;PE\x07").count();
+        assert!(starts >= 3, "{text:?}");
+        assert_eq!(starts, ends, "{text:?}");
+    }
+
     #[test]
     fn generated_zsh_env_login_profile_do_not_double_source_user_files() {
         for file in [".zshenv", ".zlogin", ".zprofile"] {
@@ -735,6 +952,33 @@ mod tests {
     fn zsh_init_guards_against_execution_string() {
         let zsh_init = init_file_contents(Shell::Zsh);
         assert!(zsh_init.contains("ZSH_EXECUTION_STRING"));
+    }
+
+    /// #222: `is start` falls back to `$SHELL` — the login shell — when it
+    /// cannot tell which shell started it, because `BASH_VERSION` and friends
+    /// are not exported. Each init file names its own shell.
+    #[test]
+    fn init_files_name_their_shell() {
+        for (shell, start) in [
+            (Shell::Bash, "is start --shell bash"),
+            (Shell::Zsh, "is start --shell zsh"),
+            (Shell::Fish, "is start --shell fish"),
+            (Shell::Xonsh, "'is', 'start', '--shell', 'xonsh'"),
+            (Shell::Nu, "^is start --shell nu"),
+        ] {
+            let init = init_file_contents(shell);
+            assert!(init.contains(start), "{shell:?}: {init}");
+        }
+        let ps = init_file_contents(Shell::Pwsh);
+        assert!(ps.contains("is start --shell $(if ( $PSVersionTable.PSEdition -eq 'Core' ) { 'pwsh' } else { 'powershell' })"), "{ps}");
+    }
+
+    /// #216: `bash -i -c …` (the alias probe, or any script run that way)
+    /// must not start a wrapped session.
+    #[test]
+    fn bash_init_guards_against_execution_string() {
+        let bash_init = init_file_contents(Shell::Bash);
+        assert!(bash_init.contains("BASH_EXECUTION_STRING"));
     }
 
     /// Resource writes go through a temp file + rename so an interrupted pass

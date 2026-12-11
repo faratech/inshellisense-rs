@@ -22,6 +22,38 @@ pub use windows::*;
 /// Result type for platform operations.
 pub type PtyResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Ends a `PtyHandle::poll` early from another thread (or, on Unix, a signal
+/// handler). Finished completions, engine and alias publication, resize and
+/// child exit used to wait for the poll timeout: ~50 ms per keystroke and 20
+/// idle wakeups a second (#226).
+#[derive(Clone, Default)]
+pub struct Waker(Option<std::sync::Arc<WakeSource>>);
+
+impl Waker {
+    /// A waker that wakes nothing (tests, fake PTYs).
+    pub fn noop() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn from_source(source: std::sync::Arc<WakeSource>) -> Self {
+        Self(Some(source))
+    }
+
+    pub fn wake(&self) {
+        if let Some(source) = &self.0 {
+            source.wake();
+        }
+    }
+}
+
+/// How long `poll` may sleep with nothing to do. Everything that changes the
+/// display wakes it explicitly; the timeout is a safety net. Windows still
+/// learns of a resize by polling, so it keeps a short one.
+#[cfg(unix)]
+pub const IDLE_POLL_MS: i32 = 1000;
+#[cfg(windows)]
+pub const IDLE_POLL_MS: i32 = 50;
+
 /// Spawned PTY handle — wraps the platform-specific PTY resources.
 /// The main loop in pty.rs uses this trait to read/write/poll/resize
 /// without knowing which platform it's on.
@@ -54,6 +86,9 @@ pub trait PtyHandle {
 
     /// Close the PTY. Called on exit.
     fn close(&mut self);
+
+    /// A handle that ends the current or next `poll` from another thread.
+    fn waker(&self) -> Waker;
 }
 
 /// Platform-specific raw descriptor type.

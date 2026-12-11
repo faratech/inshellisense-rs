@@ -1,3 +1,12 @@
+# Idempotency guard. The wrapper rc file sources this file, and so does the
+# user's own rc file through the installed init line once ISTERM is set. A second
+# load wrapped zle-line-init around itself, which then recursed on every
+# prompt until FUNCNEST stopped it (#220).
+if [[ -n "${__is_integration_loaded:-}" ]]; then
+	return 0
+fi
+__is_integration_loaded=1
+
 autoload -U add-zsh-hook
 
 __is_prompt_start() {

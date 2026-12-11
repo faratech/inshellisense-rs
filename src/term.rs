@@ -87,6 +87,18 @@ impl TermTracker {
         self.state.prompt_end_row.is_some()
     }
 
+    /// Should a keystroke anchor the command at the cursor?
+    ///
+    /// Only when nothing else will: no prompt marker has ever arrived (the
+    /// markerless ConPTY case the fallback exists for), or a `PromptEnd` is
+    /// still waiting for its paint. In a shell whose markers work, a missing
+    /// anchor means a foreground program owns the terminal — anchoring there
+    /// completed whatever was typed into a REPL, `cat`, or typed ahead of a
+    /// running command, and drew popups over its output (#213).
+    pub fn wants_fallback_anchor(&self) -> bool {
+        self.state.prompt_end_row.is_none() && (!self.saw_prompt_marker || self.pending_prompt_end)
+    }
+
     /// Fallback for platforms where OSC 6973 markers are stripped
     /// (e.g. Windows ConPTY). Called when the user starts typing
     /// but no PromptEnd has been received — the cursor is sitting
@@ -166,6 +178,13 @@ impl TermTracker {
             Some((idx, _)) => &self.state.command[..idx],
             None => &self.state.command,
         }
+    }
+
+    /// Screen row `row` as terminal bytes: its text with the attributes it
+    /// was drawn with, up to its last visible cell. A popup painted over
+    /// earlier output repaints the rows it covered from this (#211).
+    pub fn row_ansi(&self, row: u16) -> Vec<u8> {
+        row_ansi(self.parser.screen(), row)
     }
 
     /// Called on SIGWINCH — tell the headless vt parser about the new
@@ -487,6 +506,87 @@ fn row_char_count(screen: &vt100::Screen, row: usize, start_col: usize, end_col:
     n
 }
 
+type CellStyle = (vt100::Color, vt100::Color, bool, bool, bool, bool, bool);
+
+fn cell_style(cell: &vt100::Cell) -> CellStyle {
+    (
+        cell.fgcolor(),
+        cell.bgcolor(),
+        cell.bold(),
+        cell.dim(),
+        cell.italic(),
+        cell.underline(),
+        cell.inverse(),
+    )
+}
+
+/// Append the SGR sequence that selects `style` from a reset state.
+fn write_sgr(out: &mut Vec<u8>, style: CellStyle) {
+    use std::io::Write;
+    let (fg, bg, bold, dim, italic, underline, inverse) = style;
+    out.extend_from_slice(b"\x1b[0");
+    for (on, code) in [
+        (bold, 1),
+        (dim, 2),
+        (italic, 3),
+        (underline, 4),
+        (inverse, 7),
+    ] {
+        if on {
+            let _ = write!(out, ";{code}");
+        }
+    }
+    for (color, base, bright, extended) in [(fg, 30, 90, 38), (bg, 40, 100, 48)] {
+        let _ = match color {
+            vt100::Color::Default => Ok(()),
+            vt100::Color::Idx(n) if n < 8 => write!(out, ";{}", base + u16::from(n)),
+            vt100::Color::Idx(n) if n < 16 => write!(out, ";{}", bright + u16::from(n) - 8),
+            vt100::Color::Idx(n) => write!(out, ";{extended};5;{n}"),
+            vt100::Color::Rgb(r, g, b) => write!(out, ";{extended};2;{r};{g};{b}"),
+        };
+    }
+    out.push(b'm');
+}
+
+fn row_ansi(screen: &vt100::Screen, row: u16) -> Vec<u8> {
+    let cols = screen.size().1;
+    let shown = |cell: &vt100::Cell| {
+        cell.has_contents()
+            || cell.bgcolor() != vt100::Color::Default
+            || cell.inverse()
+            || cell.underline()
+    };
+    // Cells past the last visible one are already blank after `ESC[2K`.
+    let end = (0..cols)
+        .rev()
+        .find(|&col| screen.cell(row, col).is_some_and(shown))
+        .map_or(0, |col| col + 1);
+    let mut out = Vec::new();
+    let mut style = None;
+    for col in 0..end {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let this = cell_style(cell);
+        if style != Some(this) {
+            write_sgr(&mut out, this);
+            style = Some(this);
+        }
+        if cell.has_contents() {
+            out.extend_from_slice(cell.contents().as_bytes());
+        } else {
+            out.push(b' ');
+        }
+    }
+    if style.is_some() {
+        out.extend_from_slice(b"\x1b[0m");
+    }
+    out
+}
+
 fn row_text(screen: &vt100::Screen, row: usize, start_col: usize, end_col: usize) -> String {
     let mut s = String::new();
     let max_col = end_col.min(screen.size().1 as usize);
@@ -587,6 +687,49 @@ mod tests {
         assert!(markerless.terminal_app_active());
         markerless.feed(b"\x1b[?1049l", &[]);
         assert!(!markerless.terminal_app_active());
+    }
+
+    /// #213: the cursor-position fallback is for sessions with no prompt
+    /// markers. Once a marker has been seen, a missing anchor means a
+    /// foreground program is running, and keystrokes must not re-anchor.
+    #[test]
+    fn fallback_anchor_is_only_wanted_without_working_markers() {
+        // Markerless (old ConPTY): the fallback is the only anchor source.
+        let mut markerless = TermTracker::new(24, 80);
+        markerless.feed(b"C:\\> ", &[]);
+        assert!(markerless.wants_fallback_anchor());
+        markerless.set_fallback_anchor();
+        assert!(!markerless.wants_fallback_anchor());
+        markerless.feed(b"dir", &[]);
+        assert_eq!(markerless.state().command, "dir");
+
+        // Integrated: at the prompt the marker anchor is in place.
+        let mut tracker = TermTracker::new(24, 80);
+        tracker.feed_ordered(
+            b"> cat",
+            &[(0, IsEvent::PromptStart), (2, IsEvent::PromptEnd)],
+        );
+        assert!(tracker.has_prompt_anchor());
+        assert!(!tracker.wants_fallback_anchor());
+        // Enter: the program now owns the terminal and the anchor is gone…
+        tracker.feed(b"\r\n", &[]);
+        assert!(!tracker.has_prompt_anchor());
+        // …and typing into it must not bring one back.
+        assert!(!tracker.wants_fallback_anchor());
+        tracker.feed(b"git ch", &[]);
+        assert_eq!(tracker.state().command, "");
+        // The next real prompt restores completion.
+        tracker.feed_ordered(
+            b"\r\n> git",
+            &[(2, IsEvent::PromptStart), (4, IsEvent::PromptEnd)],
+        );
+        assert_eq!(tracker.state().command, "git");
+
+        // ConPTY ordering: markers first, paint later. Until the paint
+        // arrives the deferred PromptEnd is the anchor in waiting.
+        let mut deferred = TermTracker::new(24, 80);
+        deferred.feed(b"", &[IsEvent::PromptStart, IsEvent::PromptEnd]);
+        assert!(deferred.wants_fallback_anchor());
     }
 
     /// The `INSH_DUMP_BYTES` transcript is private: created 0600, never

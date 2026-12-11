@@ -247,6 +247,30 @@ impl Renderer {
         }
     }
 
+    /// Remember what the visible popup covers so `clear` can repaint it.
+    /// `row` returns one screen row as terminal bytes (#211).
+    pub fn capture_popup_underlay(&mut self, cursor_row: u16, row: impl Fn(u16) -> Vec<u8>) {
+        let popup = match self {
+            Renderer::Popup(p) => p,
+            Renderer::Hybrid { popup, .. } => popup,
+            Renderer::Ghost(_) => return,
+        };
+        let rows = popup
+            .covered_rows(cursor_row)
+            .map(|(first, count)| (first..first + count).map(&row).collect())
+            .unwrap_or_default();
+        popup.set_underlay(rows);
+    }
+
+    /// Drop the recorded underlay: after a resize the terminal has reflowed
+    /// and the saved rows no longer describe the screen.
+    pub fn forget_popup_underlay(&mut self) {
+        match self {
+            Renderer::Popup(p) | Renderer::Hybrid { popup: p, .. } => p.set_underlay(Vec::new()),
+            Renderer::Ghost(_) => {}
+        }
+    }
+
     pub fn clear_ghost(&mut self, out: &mut impl io::Write) -> io::Result<()> {
         match self {
             Renderer::Ghost(g) => g.clear(out),

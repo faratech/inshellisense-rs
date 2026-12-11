@@ -33,16 +33,6 @@ inshellisense
 
 ─────────────────────────────────────────────────────────────────────────────
 
-bash-preexec
-  Copyright (c) 2015 Ryan Caloras
-  https://github.com/rcaloras/bash-preexec
-  License: MIT (see LICENSES/bash-preexec-MIT.txt)
-
-  shell/bash-preexec.sh — vendored verbatim for use by the shell
-  integration script.
-
-─────────────────────────────────────────────────────────────────────────────
-
 Cargo dependencies (transitive, loaded at build time): see Cargo.lock for
 the full list and `cargo license` for individual license details. Notable
 runtime dependencies:

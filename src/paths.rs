@@ -11,7 +11,6 @@
 //!   log/                     # verbose-mode debug logs
 //!   shell/                   # canonical shell integration scripts
 //!     shellIntegration.bash
-//!     bash-preexec.sh
 //!     shellIntegration-env.zsh
 //!     shellIntegration-login.zsh
 //!     shellIntegration-profile.zsh

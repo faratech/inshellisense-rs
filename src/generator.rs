@@ -7,7 +7,6 @@
 //! Phase 2 change: multiple generators per arg execute concurrently on
 //! scoped threads. One-or-zero generator still takes the fast path.
 
-use crate::shell::Shell;
 use crate::spec::model::{
     Arg, CacheSpec, CacheStrategy, Generator, PostProcess, PostProcessKind, ProjectFileReader,
     ScriptInput, Subcommand, Suggestion, SuggestionType, Template,
@@ -36,6 +35,76 @@ impl Cancellation {
 
 thread_local! {
     static REQUEST: std::cell::RefCell<Option<Cancellation>> = const { std::cell::RefCell::new(None) };
+    /// Identity of the command line around the token being completed; see
+    /// `with_token_context`.
+    static TOKEN_CONTEXT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `run` with uncached script output memoized for `context`: the cwd and
+/// the line up to the token being typed. A script's output does not depend
+/// on the partial token, yet without a cache policy — 685 of 686 bundled
+/// script generators — every keystroke of that token re-ran it (#229).
+pub(crate) fn with_token_context<T>(context: Option<u64>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TOKEN_CONTEXT.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(TOKEN_CONTEXT.with(|slot| slot.replace(context)));
+    run()
+}
+
+fn current_token_context() -> Option<u64> {
+    TOKEN_CONTEXT.with(std::cell::Cell::get)
+}
+
+/// Output of uncached scripts for the most recent token contexts.
+struct TokenMemo {
+    started: Instant,
+    outputs: HashMap<CacheKey, Arc<Vec<String>>>,
+}
+
+/// A token context older than this is not trusted: the user may have paused
+/// mid-word for a long time while the world changed.
+const TOKEN_MEMO_MAX_AGE: Duration = Duration::from_secs(30);
+const TOKEN_MEMO_CONTEXTS: usize = 4;
+const TOKEN_MEMO_MAX_ENTRIES: usize = 32;
+
+static TOKEN_MEMO: LazyLock<Mutex<HashMap<u64, TokenMemo>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn memoized_for_token(
+    context: u64,
+    key: CacheKey,
+    run: impl FnOnce() -> Option<Vec<String>>,
+) -> Vec<String> {
+    {
+        let mut memo = TOKEN_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        memo.retain(|_, m| m.started.elapsed() < TOKEN_MEMO_MAX_AGE);
+        if let Some(values) = memo.get(&context).and_then(|m| m.outputs.get(&key)) {
+            return values.as_ref().clone();
+        }
+    }
+    // Not held across the run: other requests must not wait on it.
+    let Some(values) = run() else {
+        return Vec::new();
+    };
+    let mut memo = TOKEN_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if !memo.contains_key(&context) && memo.len() >= TOKEN_MEMO_CONTEXTS {
+        let oldest = memo.iter().min_by_key(|(_, m)| m.started).map(|(k, _)| *k);
+        if let Some(oldest) = oldest {
+            memo.remove(&oldest);
+        }
+    }
+    let entry = memo.entry(context).or_insert_with(|| TokenMemo {
+        started: Instant::now(),
+        outputs: HashMap::new(),
+    });
+    if entry.outputs.len() < TOKEN_MEMO_MAX_ENTRIES {
+        entry.outputs.insert(key, Arc::new(values.clone()));
+    }
+    values
 }
 
 fn current_request() -> Option<Cancellation> {
@@ -134,16 +203,15 @@ static CACHE: LazyLock<Mutex<HashMap<CacheKey, Arc<CacheEntry>>>> =
 /// The `help` template completes them (`git help <TAB>` → `commit`, `log`, …);
 /// 93 bundled specs use it.
 ///
-/// `shell` is the shell being wrapped — not necessarily the one that spawned
-/// us. The `history` template reads the history file of THIS shell.
+/// `history` is the engine's snapshot of the wrapped shell's history, served
+/// by the `history` template; `None` offline.
 pub fn suggestions_for_arg(
     arg: &Arg,
     cwd: &str,
     prefix: &str,
     command_args: &[CommandToken],
-    include_history: bool,
+    history: Option<&[String]>,
     help_subcommands: &[Subcommand],
-    shell: Option<Shell>,
 ) -> Vec<Suggestion> {
     let mut out: Vec<Suggestion> = arg.suggestions.clone();
 
@@ -154,10 +222,9 @@ pub fn suggestions_for_arg(
             *tpl,
             cwd,
             prefix,
-            include_history,
+            history,
             false,
             help_subcommands,
-            shell,
         ));
     }
 
@@ -171,13 +238,13 @@ pub fn suggestions_for_arg(
                 cwd,
                 prefix,
                 command_args,
-                include_history,
+                history,
                 help_subcommands,
-                shell,
             ));
         }
         _ => {
             let request = current_request();
+            let token_context = current_token_context();
             let results: Vec<Vec<Suggestion>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = arg
                     .generators
@@ -185,16 +252,17 @@ pub fn suggestions_for_arg(
                     .map(|g| {
                         let request = request.clone();
                         scope.spawn(move || {
-                            with_request(request, || {
-                                run_generator(
-                                    g,
-                                    cwd,
-                                    prefix,
-                                    command_args,
-                                    include_history,
-                                    help_subcommands,
-                                    shell,
-                                )
+                            with_token_context(token_context, || {
+                                with_request(request, || {
+                                    run_generator(
+                                        g,
+                                        cwd,
+                                        prefix,
+                                        command_args,
+                                        history,
+                                        help_subcommands,
+                                    )
+                                })
                             })
                         })
                     })
@@ -215,9 +283,8 @@ fn run_generator(
     cwd: &str,
     prefix: &str,
     command_args: &[CommandToken],
-    include_history: bool,
+    history: Option<&[String]>,
     help_subcommands: &[Subcommand],
-    shell: Option<Shell>,
 ) -> Vec<Suggestion> {
     if current_request()
         .as_ref()
@@ -225,15 +292,7 @@ fn run_generator(
     {
         return Vec::new();
     }
-    let mut out = run_generator_inner(
-        g,
-        cwd,
-        prefix,
-        command_args,
-        include_history,
-        help_subcommands,
-        shell,
-    );
+    let mut out = run_generator_inner(g, cwd, prefix, command_args, history, help_subcommands);
     // Script output, glob matches and project files are whatever the
     // directory or the tools in it say, not spec text: mark them so the
     // accept path quotes them. Templates are handled by type (filesystem
@@ -265,9 +324,8 @@ fn run_generator_inner(
     cwd: &str,
     prefix: &str,
     command_args: &[CommandToken],
-    include_history: bool,
+    history: Option<&[String]>,
     help_subcommands: &[Subcommand],
-    shell: Option<Shell>,
 ) -> Vec<Suggestion> {
     match g {
         Generator::Script {
@@ -288,15 +346,7 @@ fn run_generator_inner(
         Generator::Template { template } => {
             // The generator form of a filepaths/folders template appends `..`
             // (upstream `python `/`node `/`cd ` show it).
-            template_suggestions(
-                *template,
-                cwd,
-                prefix,
-                include_history,
-                true,
-                help_subcommands,
-                shell,
-            )
+            template_suggestions(*template, cwd, prefix, history, true, help_subcommands)
         }
         Generator::Glob { pattern } => glob_paths(pattern, cwd),
         Generator::Custom { .. } => Vec::new(), // always empty without JS
@@ -1002,10 +1052,9 @@ fn template_suggestions(
     tpl: Template,
     cwd: &str,
     prefix: &str,
-    include_history: bool,
+    history: Option<&[String]>,
     from_generator: bool,
     help_subcommands: &[Subcommand],
-    shell: Option<Shell>,
 ) -> Vec<Suggestion> {
     match tpl {
         // Only the FOLDERS generator appends `..` (matches upstream `cd `);
@@ -1013,17 +1062,15 @@ fn template_suggestions(
         // filepaths never sets add_parent.
         Template::Filepaths => list_paths(cwd, prefix, false, false),
         Template::Folders => list_paths(cwd, prefix, true, from_generator),
-        // Offline `complete` has no live session history (upstream returns
-        // none here); only surface history in the interactive engine.
-        Template::History if !include_history => Vec::new(),
-        // Read the WRAPPED shell's history. The no-arg loader resolves the
-        // shell of the *parent* process, so `is start --shell fish` launched
-        // from bash served ssh/scp/rsync completions out of ~/.bash_history
-        // and never saw anything typed in the wrapped session.
-        Template::History => crate::history::load_for(shell.unwrap_or_else(crate::shell::detect))
-            .into_iter()
+        // The engine's snapshot of the wrapped shell's history, already
+        // loaded for ghost text. Re-reading the file here cost a full read
+        // and parse on every keystroke (#231). Offline `complete` passes
+        // none, as upstream has no live session history there.
+        Template::History => history
+            .unwrap_or_default()
+            .iter()
             .map(|h| Suggestion {
-                name: h,
+                name: h.clone(),
                 suggestion_type: SuggestionType::Arg,
                 priority: Some(55),
                 ..Default::default()
@@ -1085,6 +1132,97 @@ fn expand_tilde(dir: &str) -> Option<std::path::PathBuf> {
     })
 }
 
+/// One directory entry, with its lowercased name for matching.
+struct ListedEntry {
+    name: String,
+    folded: String,
+    is_dir: bool,
+}
+
+/// A directory's entries, in byte order of name. Typing a path lists the same
+/// directory on every keystroke — twice when an arg carries both the
+/// `filepaths` and `folders` templates — and a large directory cost tens of
+/// milliseconds each time (#232).
+struct DirListing {
+    dir: std::path::PathBuf,
+    modified: std::time::SystemTime,
+    listed: std::time::SystemTime,
+    entries: Arc<Vec<ListedEntry>>,
+}
+
+/// The most recently listed directories.
+static LISTINGS: Mutex<Vec<DirListing>> = Mutex::new(Vec::new());
+const LISTINGS_KEPT: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Directory reads performed by this thread, for tests.
+    static DIRECTORY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A listing is reused while the directory's mtime is unchanged — unless that
+/// mtime was within this window of the listing, where a coarse timestamp
+/// could hide a later change (the same rule git applies to its index).
+const LISTING_RACY_WINDOW: Duration = Duration::from_secs(2);
+
+fn directory_entries(target: &Path) -> Option<Arc<Vec<ListedEntry>>> {
+    let modified = std::fs::metadata(target).and_then(|m| m.modified()).ok();
+    if let Some(modified) = modified {
+        let listings = LISTINGS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(listing) = listings.iter().find(|l| l.dir == target)
+            && listing.modified == modified
+            && listing
+                .listed
+                .duration_since(modified)
+                .is_ok_and(|age| age > LISTING_RACY_WINDOW)
+        {
+            return Some(listing.entries.clone());
+        }
+    }
+    #[cfg(test)]
+    DIRECTORY_READS.with(|reads| reads.set(reads.get() + 1));
+    let listed = std::time::SystemTime::now();
+    let request = current_request();
+    let mut entries = Vec::new();
+    for (index, entry) in std::fs::read_dir(target).ok()?.flatten().enumerate() {
+        // A huge directory must not outlive the keystroke that asked for it.
+        if index % 1024 == 1023 && request.as_ref().is_some_and(Cancellation::is_cancelled) {
+            return None;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Directory entries normally carry their type already. Only symlinks
+        // need a metadata lookup to follow their target (otherwise `cd`
+        // drops directory links). Avoid a stat for every ordinary entry.
+        let is_dir = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => std::fs::metadata(entry.path())
+                .map(|m| m.is_dir())
+                .unwrap_or(false),
+        };
+        entries.push(ListedEntry {
+            folded: name.to_lowercase(),
+            name,
+            is_dir,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let entries = Arc::new(entries);
+    if let Some(modified) = modified {
+        let mut listings = LISTINGS.lock().unwrap_or_else(|e| e.into_inner());
+        listings.retain(|l| l.dir != target);
+        if listings.len() >= LISTINGS_KEPT {
+            listings.remove(0);
+        }
+        listings.push(DirListing {
+            dir: target.to_path_buf(),
+            modified,
+            listed,
+            entries: entries.clone(),
+        });
+    }
+    Some(entries)
+}
+
 fn list_paths(cwd: &str, prefix: &str, dirs_only: bool, add_parent: bool) -> Vec<Suggestion> {
     let base = Path::new(cwd);
     let (dir, file_prefix) = split_path_prefix(prefix);
@@ -1095,49 +1233,33 @@ fn list_paths(cwd: &str, prefix: &str, dirs_only: bool, add_parent: bool) -> Vec
     } else {
         base.join(dir)
     };
-    let Ok(entries) = std::fs::read_dir(&target) else {
+    let Some(entries) = directory_entries(&target) else {
         return Vec::new();
     };
     // Upstream matches path basenames by case-insensitive SUBSTRING, not
     // prefix — `ls fil` surfaces `afile.txt`, `ls xt` surfaces `*.txt`
     // (verified against the installed binary).
     let needle = file_prefix.to_lowercase();
-    let mut pairs: Vec<(String, bool)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.to_lowercase().contains(&needle) {
-            continue;
-        }
-        // Directory entries normally carry their type already. Only symlinks
-        // need a metadata lookup to follow their target (otherwise `cd`
-        // drops directory links). Avoid a stat for every ordinary entry.
-        let is_dir = match entry.file_type() {
-            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
-            _ => std::fs::metadata(entry.path())
-                .map(|m| m.is_dir())
-                .unwrap_or(false),
-        };
-        if dirs_only && !is_dir {
-            continue;
-        }
-        pairs.push((name, is_dir));
-    }
-    if dirs_only {
-        // Folders template (`cd `): upstream lists non-hidden dirs first,
-        // then hidden, each alphabetical. (Safe for `ls`, which lists via the
-        // filepaths template first; the folders-template dirs dedup away.)
-        pairs.sort_by(|a, b| {
-            a.0.starts_with('.')
-                .cmp(&b.0.starts_with('.'))
-                .then_with(|| a.0.cmp(&b.0))
-        });
+    let matching = entries
+        .iter()
+        .filter(|e| e.folded.contains(&needle) && (!dirs_only || e.is_dir));
+    // Filepaths template: plain alphabetical (hidden dotfiles come first
+    // since `.` < any letter in ASCII). Files and directories interleave —
+    // upstream does NOT group dirs first, and does NOT add `..` here (that
+    // is `cd`-spec-specific). Folders template (`cd `): upstream lists
+    // non-hidden dirs first, then hidden, each alphabetical. (Safe for `ls`,
+    // which lists via the filepaths template first; the folders-template
+    // dirs dedup away.) The listing is already in name order.
+    let pairs: Vec<(String, bool)> = if dirs_only {
+        let (hidden, visible): (Vec<_>, Vec<_>) = matching.partition(|e| e.name.starts_with('.'));
+        visible
+            .into_iter()
+            .chain(hidden)
+            .map(|e| (e.name.clone(), e.is_dir))
+            .collect()
     } else {
-        // Filepaths template: plain alphabetical (hidden dotfiles come first
-        // since `.` < any letter in ASCII). Files and directories interleave —
-        // upstream does NOT group dirs first, and does NOT add `..` here (that
-        // is `cd`-spec-specific).
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    }
+        matching.map(|e| (e.name.clone(), e.is_dir)).collect()
+    };
 
     let mut out = Vec::with_capacity(pairs.len());
     for (name, is_dir) in pairs {
@@ -1244,6 +1366,20 @@ fn run_shell_line(
     // No policy, or a zero TTL, bypasses both cache reads and cache writes.
     // In particular another generator's longer TTL cannot override this call.
     let Some(spec) = cache.filter(|spec| !spec.ttl().is_zero()) else {
+        // No policy at all: reuse this token's earlier run. An explicit
+        // zero TTL still runs every time.
+        if cache.is_none()
+            && let Some(context) = current_token_context()
+        {
+            let key = CacheKey {
+                command: command.clone(),
+                cwd: Some(cwd.to_string()),
+                separator: sep.to_string(),
+            };
+            return memoized_for_token(context, key, || {
+                run_and_split(command, sep, timeout_ms, cwd)
+            });
+        }
         return run_and_split(command, sep, timeout_ms, cwd).unwrap_or_default();
     };
 
@@ -1496,6 +1632,8 @@ fn capture_generator(
     let overflowed = || overflowed.load(std::sync::atomic::Ordering::Acquire);
 
     let start = Instant::now();
+    // Output that arrived (reader at EOF) before the child was reaped.
+    let mut early: Option<Vec<u8>> = None;
     loop {
         // Over the cap: the output is unusable, so stop the generator (and
         // its process group) now instead of letting it block on a full pipe
@@ -1519,6 +1657,9 @@ fn capture_generator(
                     .max(Duration::from_millis(50));
                 if !status.success() {
                     return None;
+                }
+                if let Some(bytes) = early.take() {
+                    return (!overflowed()).then_some(bytes);
                 }
                 let deadline = Instant::now() + grace;
                 while !request.is_some_and(Cancellation::is_cancelled) {
@@ -1548,7 +1689,20 @@ fn capture_generator(
                     let _ = rx.recv_timeout(Duration::from_millis(50));
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                // Wait on the reader rather than sleeping blind: its EOF
+                // means the generator is finishing, and it is reaped at
+                // once instead of up to 10 ms later on every run (#233).
+                if early.is_none() {
+                    match rx.recv_timeout(POLL_INTERVAL) {
+                        Ok(bytes) => early = Some(bytes),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            std::thread::sleep(POLL_INTERVAL);
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             Err(_) => {
                 kill_generator_child(&mut child);
@@ -2499,53 +2653,123 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The `history` template must read the history file of the shell being
-    /// WRAPPED (`is start --shell fish` launched from bash), not whichever
-    /// shell `detect()` finds in our own environment. fish stores `- cmd:`
-    /// records, so loading with the wrong shell both reads the wrong file and
-    /// leaks the raw record line into the suggestions.
+    /// #232: a directory is read again only when it changed; a listing taken
+    /// right after a change is never trusted.
+    #[cfg(unix)]
     #[test]
-    fn history_template_loads_the_wrapped_shells_history() {
-        let dir = crate::test_support::unique_temp_dir("hist");
-        let path = dir.join("history");
-        std::fs::write(&path, "- cmd: git status\n  when: 1700000000\n").unwrap();
-
-        let prev = std::env::var("HISTFILE").ok();
-        // SAFETY: no other test in this binary reads HISTFILE; restored below.
-        unsafe {
-            std::env::set_var("HISTFILE", &path);
-        }
-        // Eight bundled specs route their main argument through this template
-        // (ssh, scp, sftp, rsync, curl, mosh, awsume, preset).
-        let arg = Arg {
-            templates: vec![Template::History],
-            ..Default::default()
+    fn directory_listing_is_reused_while_the_directory_is_unchanged() {
+        use std::time::{Duration, SystemTime};
+        let dir = crate::test_support::unique_temp_dir("listing");
+        let cwd = dir.to_str().unwrap().to_owned();
+        let reads = || DIRECTORY_READS.with(std::cell::Cell::get);
+        let set_mtime = |ago: u64| {
+            std::fs::File::open(&dir)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(ago))
+                .unwrap();
         };
-        let names = |shell| -> Vec<String> {
-            suggestions_for_arg(&arg, ".", "", &[], true, &[], Some(shell))
+        let names = |prefix: &str, dirs_only| -> Vec<String> {
+            list_paths(&cwd, prefix, dirs_only, false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
         };
-        let fish = names(Shell::Fish);
-        let bash = names(Shell::Bash);
-        match prev {
-            Some(v) => unsafe { std::env::set_var("HISTFILE", v) },
-            None => unsafe { std::env::remove_var("HISTFILE") },
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(dir.join("beta"), "").unwrap();
+        std::fs::write(dir.join("alpha"), "").unwrap();
+        std::fs::create_dir(dir.join(".hidden")).unwrap();
+        std::fs::create_dir(dir.join("zdir")).unwrap();
+        set_mtime(60);
 
-        assert!(
-            fish.iter().any(|n| n == "git status"),
-            "fish records were not parsed as commands: {fish:?}"
-        );
-        // Same bytes through the POSIX loader: the raw `- cmd:` record line
-        // leaks through as the suggestion, which is what a wrapped-shell
-        // mismatch used to surface.
-        assert!(
-            bash.iter().any(|n| n == "- cmd: git status"),
-            "expected the fish record to leak through under the bash loader: {bash:?}"
-        );
+        let before = reads();
+        assert_eq!(names("", false), [".hidden", "alpha", "beta", "zdir"]);
+        // Same directory, other templates and prefixes: no further reads.
+        assert_eq!(names("", true), ["zdir", ".hidden"]);
+        assert_eq!(names("a", false), ["alpha", "beta"]);
+        assert_eq!(reads(), before + 1);
+
+        // A change moves the mtime and is seen.
+        std::fs::write(dir.join("gamma"), "").unwrap();
+        set_mtime(30);
+        assert!(names("", false).contains(&"gamma".to_string()));
+        assert_eq!(reads(), before + 2);
+        // Modified moments ago: re-read every time, however it looks.
+        std::fs::write(dir.join("delta"), "").unwrap();
+        assert!(names("", false).contains(&"delta".to_string()));
+        assert!(names("", false).contains(&"delta".to_string()));
+        assert_eq!(reads(), before + 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #229: within one token context an uncached script runs once; a new
+    /// context, no context, or an explicit zero TTL runs it again.
+    #[cfg(unix)]
+    #[test]
+    fn uncached_script_runs_once_per_token_context() {
+        let dir = crate::test_support::unique_temp_dir("token-memo");
+        let log = dir.join("runs");
+        let script = |cache| Arg {
+            generators: vec![Generator::Script {
+                input: ScriptInput::Shell {
+                    script: format!("echo run >> '{}'; echo alpha", log.display()),
+                },
+                split_on: None,
+                post_process: Default::default(),
+                timeout_ms: 5_000,
+                cache,
+            }],
+            ..Default::default()
+        };
+        let runs = || {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let cwd = dir.to_str().unwrap();
+        // Contexts no engine produces: hashes, not small integers.
+        let (first, second) = (0x5eed_0001, 0x5eed_0002);
+        let uncached = script(None);
+        for prefix in ["", "a", "al", "alp"] {
+            let got = with_token_context(Some(first), || {
+                suggestions_for_arg(&uncached, cwd, prefix, &[], None, &[])
+            });
+            assert_eq!(got[0].name, "alpha");
+        }
+        assert_eq!(runs(), 1);
+        with_token_context(Some(second), || {
+            suggestions_for_arg(&uncached, cwd, "", &[], None, &[])
+        });
+        assert_eq!(runs(), 2);
+        suggestions_for_arg(&uncached, cwd, "", &[], None, &[]);
+        assert_eq!(runs(), 3);
+        let zero_ttl = script(Some(CacheSpec {
+            ttl_ms: Some(0),
+            ..Default::default()
+        }));
+        for _ in 0..2 {
+            with_token_context(Some(first), || {
+                suggestions_for_arg(&zero_ttl, cwd, "", &[], None, &[])
+            });
+        }
+        assert_eq!(runs(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The `history` template serves the engine's snapshot of the wrapped
+    /// shell's history and reads no file (#231); offline gets none.
+    #[test]
+    fn history_template_serves_the_given_snapshot() {
+        let arg = Arg {
+            templates: vec![Template::History],
+            ..Default::default()
+        };
+        let snapshot = vec!["git status".to_string(), "ssh host".to_string()];
+        let names: Vec<String> = suggestions_for_arg(&arg, ".", "", &[], Some(&snapshot), &[])
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, snapshot);
+        assert!(suggestions_for_arg(&arg, ".", "", &[], None, &[]).is_empty());
     }
 
     #[test]
@@ -2629,7 +2853,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let got = suggestions_for_arg(&arg, dir.to_str().unwrap(), "", &[], false, &[], None);
+        let got = suggestions_for_arg(&arg, dir.to_str().unwrap(), "", &[], None, &[]);
         let _ = std::fs::remove_dir_all(&dir);
         let external = |name: &str| {
             got.iter()

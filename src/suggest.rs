@@ -67,6 +67,17 @@ impl Engine {
         self.history = history::load_for(shell);
     }
 
+    /// The history file revision the current snapshot was read at.
+    pub fn history_revision(&self) -> Option<std::time::SystemTime> {
+        self.history_revision
+    }
+
+    /// Replace the history snapshot with one read at `revision`.
+    pub fn set_history(&mut self, history: Vec<String>, revision: Option<std::time::SystemTime>) {
+        self.history = history;
+        self.history_revision = revision;
+    }
+
     pub fn set_aliases(&mut self, aliases: HashMap<String, String>) {
         self.aliases = aliases;
     }
@@ -362,34 +373,51 @@ impl Engine {
 
         // Arg-driven suggestions.
         if let Some(arg) = result.active_arg {
-            candidates.extend(generator::suggestions_for_arg(
-                arg,
-                cwd,
-                &partial,
-                result.command_args,
-                !self.offline,
-                // `help` completes the *parent's* subcommands: `git help <TAB>`
-                // must list git's subcommands, not `help`'s (it has none).
-                result
-                    .parent_subcommand
-                    .map(|p| p.subcommands.as_slice())
-                    .unwrap_or(&result.subcommand.subcommands),
-                // The `history` template must read the wrapped shell's history
-                // file, not the one belonging to whatever spawned us.
-                self.shell,
-            ));
+            // Script output depends on the cwd and the words before this
+            // token, not on the partial itself: keystrokes within one token
+            // share a context, so a generator runs once per token (#229).
+            let typed_token = result.active_partial.map_or(0, |t| t.token_length);
+            let before_token = expanded.chars().count().saturating_sub(typed_token);
+            let token_context = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                cwd.hash(&mut hasher);
+                expanded
+                    .chars()
+                    .take(before_token)
+                    .for_each(|c| c.hash(&mut hasher));
+                hasher.finish()
+            };
+            candidates.extend(generator::with_token_context(Some(token_context), || {
+                generator::suggestions_for_arg(
+                    arg,
+                    cwd,
+                    &partial,
+                    result.command_args,
+                    // The `history` template serves this snapshot of the
+                    // wrapped shell's history instead of re-reading its file
+                    // (#231).
+                    (!self.offline).then_some(self.history.as_slice()),
+                    // `help` completes the *parent's* subcommands: `git help
+                    // <TAB>` must list git's subcommands, not `help`'s.
+                    result
+                        .parent_subcommand
+                        .map(|p| p.subcommands.as_slice())
+                        .unwrap_or(&result.subcommand.subcommands),
+                )
+            }));
 
             // An `isCommand` arg names another command (`sudo gi<TAB>`). The
             // resolver can only substitute a *complete* command name, so a
             // partial one offered nothing at all. Surface matching command
             // names from the registry.
             if arg.is_command && !partial.is_empty() {
-                for name in self.registry.names() {
+                for name in self.registry.names_shared().iter() {
                     if !name.starts_with(&partial) || name.contains('/') {
                         continue;
                     }
                     candidates.push(Suggestion {
-                        name,
+                        name: name.clone(),
                         suggestion_type: SuggestionType::Subcommand,
                         priority: Some(50),
                         ..Default::default()
@@ -453,7 +481,7 @@ impl Engine {
         }
         let partial_lc = partial.to_lowercase();
         let mut out: Vec<Suggestion> = Vec::new();
-        for name in self.registry.names() {
+        for name in self.registry.names_shared().iter() {
             // Skip nested path-keys like `aws/ec2` — those are
             // sub-spec load targets, not top-level executables.
             if name.contains('/') {
@@ -462,17 +490,18 @@ impl Engine {
             if !name.to_lowercase().starts_with(&partial_lc) {
                 continue;
             }
-            let spec = match self.registry.get(&name) {
-                Some(s) => s,
-                None => continue,
+            // Root facts only: `get()` parsed every matching spec (and
+            // probed coreutils for each utility) just to read these (#227).
+            let Some(root) = self.registry.root_meta(name) else {
+                continue;
             };
             out.push(Suggestion {
-                name: name.to_string(),
-                all_names: spec.names.clone(),
+                name: name.clone(),
+                all_names: root.names,
                 description: None,
                 suggestion_type: SuggestionType::Subcommand,
-                priority: Some(spec.priority.unwrap_or(40)),
-                icon: spec.icon.clone(),
+                priority: Some(root.priority.unwrap_or(40)),
+                icon: root.icon,
                 ..Default::default()
             });
         }

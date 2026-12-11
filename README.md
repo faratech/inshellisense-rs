@@ -16,7 +16,7 @@ $ git ch█eckout        ← grey suggestion ─ press → to accept
 **Close behavioral parity with upstream inshellisense**, validated against the
 upstream binary across the `complete` suggestion engine, CLI surface, and shell
 init. The checked-in parity corpus passes 117/117 cases, alongside unit, CLI,
-and shell integration regressions. 1470 specs are bundled (zstd-compressed),
+and shell integration regressions. 1470 specs are bundled (zstd-compressed, decompressed per spec on demand),
 lazy-loaded on demand with
 zero-copy byte slice indexing, and extracted statically; offline gaps that would
 need live process state or opaque JS closures are handled with Rust-native
@@ -40,16 +40,14 @@ Measured on Linux x86-64, release build:
 
 | | |
 |---|---|
-| Binary | 6.1 MB (3.8 MB of that is the embedded zstd spec bundle) |
-| Resident memory, wrapped shell idle | ~75 MB |
-| Peak memory, during cold startup | ~137 MB (down from ~216 MB via zero-copy byte slice indexing) |
-| `is complete 'git ch'` (cold, one-shot) | ~140–160 ms (down from ~220 ms) |
+| Binary | 6.2 MB (4.0 MB of that is the embedded zstd spec bundle) |
+| `is complete 'git ch'` (cold, one-shot) | ~20 ms, ~21 MB peak (was ~180 ms, ~98 MB) |
 | `is init <shell>` (shell init) | **3.5 ms**, **2.9 MB** RAM (34x faster than upstream) |
 | Wrapped shell prompt | appears immediately; the spec registry loads on a background thread |
 
-Memory is optimized via zero-copy byte slicing: the 3.8 MB zstd bundle decompresses
-into a single buffer while the index maps command names directly to `(offset, len)`
-slices, eliminating 1,470 separate heap allocations and reducing peak memory by ~80 MB.
+The bundle is stored as an index plus independent zstd frames. Startup reads only
+the index; a spec's ~8 MiB frame is decompressed the first time that spec is used,
+parsed, and dropped, so nothing close to the full 78 MB of spec JSON is ever resident.
 
 ## Why another autocomplete tool
 
@@ -297,8 +295,8 @@ Measured on Linux x86-64 (median of 20 runs, release build):
 | `--help` output | 106 ms | **1.4 ms** | **72x faster** | **2.6 MB** vs 73 MB (*28x less*) |
 | `init bash` (rc wrapper) | 115 ms | **3.5 ms** | **33x faster** | **2.9 MB** vs 74 MB (*25x less*) |
 | `init zsh` (rc wrapper) | 120 ms | **3.7 ms** | **32x faster** | **2.9 MB** vs 74 MB (*25x less*) |
-| `complete "npm install "` | 624 ms | **191 ms** | **3.3x faster** | 138 MB vs 75 MB |
-| `complete "kubectl get "` | 200 ms | **158 ms** | **1.3x faster** | 136 MB vs 75 MB |
+| `complete "npm install "` | 624 ms | **20 ms** | **31x faster** | **22 MB** vs 75 MB (*3.5x less*) |
+| `complete "kubectl get "` | 200 ms | **20 ms** | **10x faster** | **22 MB** vs 75 MB (*3.5x less*) |
 | Interactive typing (`is start`) | V8 GC jitter | **< 1 ms** deterministic | Real-time | Zero GC pauses |
 
 ## Roadmap
@@ -332,8 +330,6 @@ inshellisense-rs stands on the shoulders of:
 - **[@withfig/autocomplete](https://github.com/withfig/autocomplete)** by
   Hercules Labs (Fig, now AWS) — the ~715 completion specs that make this
   useful on real commands.
-- **[bash-preexec](https://github.com/rcaloras/bash-preexec)** by Ryan
-  Caloras — the precmd/preexec plumbing for the shell integration.
 - **[uutils/coreutils](https://github.com/uutils/coreutils)** and Microsoft's
   [Coreutils for Windows](https://github.com/microsoft/coreutils) — the
   utilities detected and completed at runtime.

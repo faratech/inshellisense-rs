@@ -6,7 +6,7 @@
 #![cfg(windows)]
 
 use super::keys::{KeyEvent, StdinKind, decode_key_event};
-use super::{PtyHandle, PtyResult, RawDescriptor};
+use super::{PtyHandle, PtyResult, RawDescriptor, Waker};
 use std::mem;
 use std::ptr;
 use windows_sys::Win32::Foundation::*;
@@ -65,6 +65,30 @@ pub struct WindowsPty {
     stdin_eof: std::cell::Cell<bool>,
     /// High half of a UTF-16 surrogate pair, awaiting its low half.
     pending_surrogate: std::cell::Cell<u16>,
+    /// Auto-reset event in every wait set; `waker` signals it (#226).
+    wake_event: HANDLE,
+    waker: Waker,
+}
+
+/// An auto-reset event that ends `WaitForMultipleObjects` in `poll`.
+pub struct WakeSource {
+    event: HANDLE,
+}
+
+// SAFETY: an event handle may be signaled from any thread.
+unsafe impl Send for WakeSource {}
+unsafe impl Sync for WakeSource {}
+
+impl WakeSource {
+    pub(super) fn wake(&self) {
+        unsafe { SetEvent(self.event) };
+    }
+}
+
+impl Drop for WakeSource {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.event) };
+    }
 }
 
 impl WindowsPty {
@@ -196,8 +220,18 @@ impl WindowsPty {
 
             let stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
             let stdin_kind = classify_stdin(stdin_handle);
+            let wake_event = CreateEventW(ptr::null(), FALSE, FALSE, ptr::null());
+            let waker = if wake_event.is_null() {
+                Waker::noop()
+            } else {
+                // The source owns the handle and closes it when the last
+                // waker is gone; `wake_event` is only used while `self` lives.
+                Waker::from_source(std::sync::Arc::new(WakeSource { event: wake_event }))
+            };
 
             Ok(Self {
+                wake_event,
+                waker,
                 hpc,
                 child_process: pi.hProcess,
                 child_thread: pi.hThread,
@@ -428,23 +462,30 @@ impl PtyHandle for WindowsPty {
             // makes the whole wait fail instantly and forever, starving PTY
             // reads until the screen freezes, and a spent file/device handle
             // is signaled permanently, which spun one core at 100% (#50).
-            if !self.stdin_kind.pollable(self.stdin_eof.get()) {
-                return (
-                    WaitForSingleObject(self.pty_output_read, timeout_ms as u32) == WAIT_OBJECT_0,
-                    false,
-                );
+            let stdin_pollable = self.stdin_kind.pollable(self.stdin_eof.get());
+            let pty_now = || WaitForSingleObject(self.pty_output_read, 0) == WAIT_OBJECT_0;
+            let stdin_now =
+                || stdin_pollable && WaitForSingleObject(self.stdin_handle, 0) == WAIT_OBJECT_0;
+            // The wake event goes last; a null one is left out.
+            let mut handles = vec![self.pty_output_read];
+            if stdin_pollable {
+                handles.push(self.stdin_handle);
             }
-
-            let handles = [self.pty_output_read, self.stdin_handle];
-            let result = WaitForMultipleObjects(2, handles.as_ptr(), FALSE, timeout_ms as u32);
+            if !self.wake_event.is_null() {
+                handles.push(self.wake_event);
+            }
+            let result = WaitForMultipleObjects(
+                handles.len() as u32,
+                handles.as_ptr(),
+                FALSE,
+                timeout_ms as u32,
+            );
             match result {
-                WAIT_OBJECT_0 => {
-                    let stdin_also = WaitForSingleObject(self.stdin_handle, 0) == WAIT_OBJECT_0;
-                    (true, stdin_also)
-                }
-                v if v == WAIT_OBJECT_0 + 1 => {
-                    let pty_also = WaitForSingleObject(self.pty_output_read, 0) == WAIT_OBJECT_0;
-                    (pty_also, true)
+                WAIT_OBJECT_0 => (true, stdin_now()),
+                v if stdin_pollable && v == WAIT_OBJECT_0 + 1 => (pty_now(), true),
+                // The wake event: report whatever else is ready too.
+                v if v > WAIT_OBJECT_0 && v < WAIT_OBJECT_0 + handles.len() as u32 => {
+                    (pty_now(), stdin_now())
                 }
                 // A failing wait must degrade rather than wedge or busy-spin:
                 // fall back to waiting on the PTY alone so output keeps
@@ -549,6 +590,10 @@ impl PtyHandle for WindowsPty {
             CloseHandle(self.child_process);
             CloseHandle(self.child_thread);
         }
+    }
+
+    fn waker(&self) -> Waker {
+        self.waker.clone()
     }
 }
 

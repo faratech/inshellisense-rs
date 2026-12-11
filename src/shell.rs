@@ -140,7 +140,10 @@ impl Shell {
                 // against an empty base.
                 env.push((
                     "PROMPT".into(),
-                    "\x1b]6973;PS\x07\x1b]6973;CWD;$P\x07$P$G \x1b]6973;PE\x07".into(),
+                    // `$P` is the raw path; cmd cannot escape it, so it goes
+                    // out under CWDRAW, which the scanner does not unescape
+                    // (`C:\proj\x64` read back as `C:\projd`, #225).
+                    "\x1b]6973;PS\x07\x1b]6973;CWDRAW;$P\x07$P$G \x1b]6973;PE\x07".into(),
                 ));
             }
         }

@@ -7,7 +7,8 @@
   "scripts": {
     "extract": "tsx extract.ts",
     "check": "tsc --noEmit",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "bundle": "tsx bundle.ts"
   },
   "dependencies": {
     "ts-morph": "^28.0.0",

@@ -394,15 +394,20 @@ where
     D: serde::Deserializer<'de>,
 {
     use serde::de::Error;
+    // `Many` first: bundled specs always use the array form, so trying the
+    // bare string first failed (building an error) for all 318k `names`
+    // before succeeding (#230). A hand-written visitor avoids the buffering
+    // too, but instantiates the target type once per deserializer and grew
+    // the binary by 125 KB for an 8% faster parse.
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum V {
-        One(String),
         Many(Vec<String>),
+        One(String),
     }
     match V::deserialize(d) {
-        Ok(V::One(s)) => Ok(vec![s]),
         Ok(V::Many(v)) => Ok(v),
+        Ok(V::One(s)) => Ok(vec![s]),
         Err(e) => Err(Error::custom(e.to_string())),
     }
 }
@@ -438,15 +443,20 @@ where
     D: serde::Deserializer<'de>,
 {
     use serde::de::Error;
+    // `Many` must be tried first. `Arg` is `#[serde(default)]`, and serde's
+    // untagged matching accepts a sequence for such a struct, so with `One`
+    // first `"args": []` became one phantom required arg. Our own serializer
+    // writes `[]` for every valueless flag, which corrupted each cached
+    // coreutils spec the second time it was loaded (#212).
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum V {
-        One(Arg),
         Many(Vec<Arg>),
+        One(Arg),
     }
     match V::deserialize(d) {
-        Ok(V::One(a)) => Ok(vec![a]),
         Ok(V::Many(v)) => Ok(v),
+        Ok(V::One(a)) => Ok(vec![a]),
         Err(e) => Err(Error::custom(e.to_string())),
     }
 }
@@ -488,6 +498,55 @@ impl Opt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #212: an empty `args` array is no args — not one phantom required arg.
+    /// Our own `Serialize` writes `"args":[]`, so this is the coreutils
+    /// cache round trip.
+    #[test]
+    fn empty_args_array_yields_no_args() {
+        let opt: Opt = serde_json::from_str(r#"{"names":["--check"],"args":[]}"#).unwrap();
+        assert!(opt.args.is_empty(), "{:?}", opt.args);
+        let spec = Subcommand {
+            names: vec!["sha256sum".into()],
+            options: vec![Opt {
+                names: vec!["--check".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let back: Subcommand = serde_json::from_slice(&serde_json::to_vec(&spec).unwrap()).unwrap();
+        assert!(back.args.is_empty());
+        assert!(back.options[0].args.is_empty());
+        let toml_spec: Subcommand = toml::from_str("names = [\"x\"]\nargs = []\n").unwrap();
+        assert!(toml_spec.args.is_empty());
+    }
+
+    /// Both upstream shapes still load, in JSON and TOML: a bare value and
+    /// an array of them.
+    #[test]
+    fn names_and_args_accept_one_or_many() {
+        let one: Subcommand =
+            serde_json::from_str(r#"{"name":"x","args":{"name":"file"}}"#).unwrap();
+        assert_eq!(one.names, ["x"]);
+        assert_eq!(one.args.len(), 1);
+        assert_eq!(one.args[0].name.as_deref(), Some("file"));
+        let many: Subcommand = serde_json::from_str(
+            r#"{"names":["x","y"],"args":[{"name":"a"},{"name":"b","isOptional":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(many.names, ["x", "y"]);
+        assert_eq!(many.args.len(), 2);
+        assert!(many.args[1].is_optional);
+        let toml_one: Subcommand =
+            toml::from_str("names = \"x\"\n[args]\nname = \"file\"\n").unwrap();
+        assert_eq!(toml_one.names, ["x"]);
+        assert_eq!(toml_one.args.len(), 1);
+        let toml_many: Subcommand =
+            toml::from_str("names = [\"x\"]\n[[args]]\nname = \"a\"\n[[args]]\nname = \"b\"\n")
+                .unwrap();
+        assert_eq!(toml_many.args.len(), 2);
+        assert!(serde_json::from_str::<Subcommand>(r#"{"names":["x"],"args":3}"#).is_err());
+    }
 
     /// A raw Fig spec uses camelCase keys. Before the aliases existed every
     /// flagged field parsed "successfully" while reverting to its default

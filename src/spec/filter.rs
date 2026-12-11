@@ -21,13 +21,15 @@ pub fn matches(strategy: FilterStrategy, candidate: &str, query: &str) -> bool {
     }
 }
 
+/// Prefix match of the lowercased strings, compared as they are lowercased:
+/// collecting both into new strings cost two allocations per candidate per
+/// keystroke (#233).
 fn ci_starts_with(s: &str, prefix: &str) -> bool {
-    let sl = s.chars().flat_map(|c| c.to_lowercase()).collect::<String>();
-    let pl = prefix
+    let mut lowered = s.chars().flat_map(char::to_lowercase);
+    prefix
         .chars()
-        .flat_map(|c| c.to_lowercase())
-        .collect::<String>();
-    sl.starts_with(&pl)
+        .flat_map(char::to_lowercase)
+        .all(|p| lowered.next() == Some(p))
 }
 
 #[cfg(test)]
@@ -38,6 +40,34 @@ mod tests {
         assert!(matches(FilterStrategy::Prefix, "Checkout", "ch"));
         assert!(matches(FilterStrategy::Prefix, "checkout", "Ch"));
         assert!(!matches(FilterStrategy::Prefix, "commit", "ch"));
+    }
+
+    /// The streaming comparison agrees with the previous implementation —
+    /// lowercase each char into a new string, then compare — including chars
+    /// whose lowercase form is longer (`İ`) and per-char sigma.
+    #[test]
+    fn prefix_match_equals_lowercase_then_compare() {
+        let words = [
+            "",
+            "ch",
+            "Checkout",
+            "İstanbul",
+            "i̇s",
+            "ß",
+            "SS",
+            "-C",
+            "日本",
+            "ΣΑΣ",
+            "σας",
+            "σασ",
+        ];
+        let lower = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<String>();
+        for s in words {
+            for p in words {
+                let expected = lower(s).starts_with(&lower(p));
+                assert_eq!(ci_starts_with(s, p), expected, "{s:?} / {p:?}");
+            }
+        }
     }
 
     #[test]

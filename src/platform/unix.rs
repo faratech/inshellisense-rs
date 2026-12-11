@@ -3,7 +3,9 @@
 //! Uses forkpty(3), poll(2), termios, waitpid(2). All POSIX-standard
 //! syscalls available on any Unix.
 
-use super::{PtyHandle, PtyResult, RawDescriptor};
+use super::{PtyHandle, PtyResult, RawDescriptor, Waker};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Saved original termios for restore on exit/signal.
 static mut ORIG_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
@@ -20,9 +22,142 @@ pub struct UnixPty {
     /// polling it — poll(2) reports a closed fd as permanently ready, which
     /// otherwise busy-spins the loop at 100% CPU with no exit path (#61).
     stdin_dead: std::cell::Cell<bool>,
+    /// Input the child has not accepted yet. The master is non-blocking, so
+    /// a write to a full PTY input queue returns `EAGAIN`; what did not fit
+    /// waits here and is flushed from `poll` when the PTY is writable again.
+    /// Dropping it lost most of a large paste to a slow reader (#158).
+    pending_input: std::cell::RefCell<std::collections::VecDeque<u8>>,
+    /// Read end of the self-pipe `poll` watches; `waker` holds the write end.
+    wake_read: OwnedFd,
+    waker: Waker,
+}
+
+/// Write end of a self-pipe. A byte in the pipe makes `poll` return.
+pub struct WakeSource {
+    write: OwnedFd,
+}
+
+impl WakeSource {
+    pub(super) fn wake(&self) {
+        wake_fd(self.write.as_raw_fd());
+    }
+}
+
+impl Drop for WakeSource {
+    fn drop(&mut self) {
+        // Stop signal handlers from writing to a descriptor that is about to
+        // be closed and possibly reused.
+        let _ = SIGNAL_WAKE_FD.compare_exchange(
+            self.write.as_raw_fd(),
+            -1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// The wake pipe signal handlers write to, or -1.
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Async-signal-safe: a single write(2). A full pipe (EAGAIN) means a wake
+/// is already pending, which is all that is needed.
+fn wake_fd(fd: libc::c_int) {
+    if fd >= 0 {
+        let byte = 1u8;
+        unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+    }
+}
+
+/// A pipe whose ends are non-blocking and close-on-exec, so neither the
+/// wrapped shell nor any generator subprocess inherits them.
+fn wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    Ok((read, write))
+}
+
+/// Make SIGWINCH and SIGCHLD wake `poll`, so a resize or the shell exiting
+/// is handled at once rather than at the next timeout.
+pub fn wake_on_signals(waker: &Waker) {
+    let Some(source) = &waker.0 else {
+        return;
+    };
+    SIGNAL_WAKE_FD.store(source.write.as_raw_fd(), Ordering::Release);
+    extern "C" fn handler(_: libc::c_int) {
+        wake_fd(SIGNAL_WAKE_FD.load(Ordering::Acquire));
+    }
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGWINCH, libc::SIGCHLD] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Above this much unaccepted input, stdin is left unread so the outer
+/// terminal applies backpressure instead of the queue growing without bound.
+const INPUT_BACKLOG_LIMIT: usize = 64 * 1024;
+
+/// Write as much of `data` as the descriptor takes right now.
+///
+/// Returns the bytes written and whether the rest is worth keeping: `true`
+/// when the descriptor was merely full, `false` when it failed for good (a
+/// PTY whose child is gone), in which case retrying can never succeed.
+fn write_available(fd: libc::c_int, data: &[u8]) -> (usize, bool) {
+    let mut offset = 0;
+    while offset < data.len() {
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[offset..].as_ptr() as *const libc::c_void,
+                data.len() - offset,
+            )
+        };
+        if n > 0 {
+            offset += n as usize;
+            continue;
+        }
+        return match errno() {
+            libc::EINTR if n < 0 => continue,
+            libc::EAGAIN if n < 0 => (offset, true),
+            _ => (offset, false),
+        };
+    }
+    (offset, true)
 }
 
 impl UnixPty {
+    /// Push queued input into the PTY until it is empty or the PTY is full.
+    fn flush_pending_input(&self) {
+        let mut pending = self.pending_input.borrow_mut();
+        while !pending.is_empty() {
+            let (front, _) = pending.as_slices();
+            match write_available(self.master_fd, front) {
+                (0, true) => break,
+                (0, false) => {
+                    pending.clear();
+                    break;
+                }
+                (written, _) => {
+                    pending.drain(..written);
+                }
+            }
+        }
+    }
+
     pub fn spawn(
         bin: &str,
         argv: &[String],
@@ -30,6 +165,49 @@ impl UnixPty {
         rows: u16,
         cols: u16,
     ) -> PtyResult<Self> {
+        // Everything the child needs is built here, before the fork. After
+        // fork only async-signal-safe calls are allowed: allocating, or
+        // `set_var` (which takes std's environment lock), deadlocks the
+        // child forever if another thread held that lock at fork time. The
+        // stuck child then also keeps every inherited pipe open (#234).
+        let cstring = |s: &str| {
+            std::ffi::CString::new(s.as_bytes()).map_err(|_| format!("NUL byte in {s:?}"))
+        };
+        let program = if bin.contains('/') {
+            bin.to_string()
+        } else {
+            super::find_on_path(bin).ok_or_else(|| format!("{bin}: not found on PATH"))?
+        };
+        let c_program = cstring(&program)?;
+        let c_argv = argv
+            .iter()
+            .map(|a| cstring(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut merged: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| !env.iter().any(|(name, _)| k.as_os_str() == name.as_str()))
+            .collect();
+        merged.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
+        let c_env = merged
+            .iter()
+            .filter_map(|(k, v)| {
+                use std::os::unix::ffi::OsStrExt;
+                let mut entry = k.as_bytes().to_vec();
+                entry.push(b'=');
+                entry.extend_from_slice(v.as_bytes());
+                std::ffi::CString::new(entry).ok()
+            })
+            .collect::<Vec<_>>();
+        let argv_ptrs: Vec<*const libc::c_char> = c_argv
+            .iter()
+            .map(|a| a.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let env_ptrs: Vec<*const libc::c_char> = c_env
+            .iter()
+            .map(|e| e.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+
         let mut master: libc::c_int = 0;
         let ws = libc::winsize {
             ws_row: rows,
@@ -41,28 +219,12 @@ impl UnixPty {
             unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null_mut(), &ws) };
         match pid {
             -1 => Err(format!("forkpty failed: {}", std::io::Error::last_os_error()).into()),
-            0 => {
-                // Child: set env vars, then exec. Single-threaded post-fork,
-                // pre-exec context, so mutating the environment is sound.
-                for (k, v) in env {
-                    unsafe {
-                        std::env::set_var(k, v);
-                    }
-                }
-                let c_bin = std::ffi::CString::new(bin.as_bytes()).expect("CString");
-                let c_argv: Vec<std::ffi::CString> = argv
-                    .iter()
-                    .map(|a| std::ffi::CString::new(a.as_bytes()).expect("CString"))
-                    .collect();
-                let c_ptrs: Vec<*const libc::c_char> = c_argv
-                    .iter()
-                    .map(|a| a.as_ptr())
-                    .chain(std::iter::once(std::ptr::null()))
-                    .collect();
-                unsafe { libc::execvp(c_bin.as_ptr(), c_ptrs.as_ptr()) };
-                eprintln!("is: execvp failed: {}", std::io::Error::last_os_error());
-                unsafe { libc::_exit(127) };
-            }
+            0 => unsafe {
+                libc::execve(c_program.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                const MSG: &[u8] = b"is: exec of the shell failed\n";
+                libc::write(2, MSG.as_ptr().cast(), MSG.len());
+                libc::_exit(127);
+            },
             _ => {
                 // Non-blocking master: the post-exit drain loop reads until
                 // EAGAIN/EOF instead of blocking forever on a slave fd some
@@ -72,10 +234,17 @@ impl UnixPty {
                 if flags >= 0 {
                     unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) };
                 }
+                // Created after the fork, so the shell never sees it.
+                let (wake_read, wake_write) = wake_pipe()?;
                 Ok(Self {
+                    wake_read,
+                    waker: Waker::from_source(std::sync::Arc::new(WakeSource {
+                        write: wake_write,
+                    })),
                     master_fd: master,
                     child_pid: pid,
                     stdin_dead: std::cell::Cell::new(false),
+                    pending_input: Default::default(),
                 })
             }
         }
@@ -92,19 +261,15 @@ impl PtyHandle for UnixPty {
     }
 
     fn pty_write(&self, data: &[u8]) {
-        let mut offset = 0;
-        while offset < data.len() {
-            let n = unsafe {
-                libc::write(
-                    self.master_fd,
-                    data[offset..].as_ptr() as *const libc::c_void,
-                    data.len() - offset,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            offset += n as usize;
+        // Anything already waiting goes first, or input would be reordered.
+        if !self.pending_input.borrow().is_empty() {
+            self.pending_input.borrow_mut().extend(data);
+            self.flush_pending_input();
+            return;
+        }
+        let (written, keep_rest) = write_available(self.master_fd, data);
+        if keep_rest && written < data.len() {
+            self.pending_input.borrow_mut().extend(&data[written..]);
         }
     }
 
@@ -132,9 +297,16 @@ impl PtyHandle for UnixPty {
     }
 
     fn poll(&self, timeout_ms: i32) -> (bool, bool) {
+        // The wake pipe sits before stdin so stdin can be left out of the
+        // set by shortening it.
         let mut fds = [
             libc::pollfd {
                 fd: self.master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake_read.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -144,19 +316,43 @@ impl PtyHandle for UnixPty {
                 revents: 0,
             },
         ];
-        let nfds = if self.stdin_dead.get() { 1 } else { 2 };
+        // While input is queued, wake when the PTY can take more; past the
+        // backlog limit stop reading stdin until it has drained (#158).
+        let backlog = self.pending_input.borrow().len();
+        if backlog > 0 {
+            fds[0].events |= libc::POLLOUT;
+        }
+        let nfds = if self.stdin_dead.get() || backlog > INPUT_BACKLOG_LIMIT {
+            2
+        } else {
+            3
+        };
         let n = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
         if n <= 0 {
             return (false, false);
         }
+        if fds[1].revents & libc::POLLIN != 0 {
+            let mut drain = [0u8; 64];
+            while unsafe {
+                libc::read(
+                    self.wake_read.as_raw_fd(),
+                    drain.as_mut_ptr().cast(),
+                    drain.len(),
+                )
+            } > 0
+            {}
+        }
+        if fds[0].revents & libc::POLLOUT != 0 {
+            self.flush_pending_input();
+        }
         // HUP/ERR/NVAL on stdin mean it will never deliver more input; stop
         // polling it or poll(2) reports it ready every cycle (#61).
-        if nfds == 2 && fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        if nfds == 3 && fds[2].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             self.stdin_dead.set(true);
         }
         (
             fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0,
-            !self.stdin_dead.get() && fds[1].revents & libc::POLLIN != 0,
+            nfds == 3 && !self.stdin_dead.get() && fds[2].revents & libc::POLLIN != 0,
         )
     }
 
@@ -187,6 +383,10 @@ impl PtyHandle for UnixPty {
 
     fn close(&mut self) {
         unsafe { libc::close(self.master_fd) };
+    }
+
+    fn waker(&self) -> Waker {
+        self.waker.clone()
     }
 }
 
@@ -263,6 +463,100 @@ fn exit_code_from_status(status: libc::c_int) -> i32 {
         128 + libc::WTERMSIG(status)
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod input_backlog_tests {
+    use super::*;
+
+    /// #158: input written while the child is not reading must arrive once
+    /// it does. The non-blocking master used to drop everything past the
+    /// kernel's queue.
+    #[test]
+    fn input_to_a_slow_reader_is_queued_not_dropped() {
+        const BYTES: usize = 300_000;
+        let bash = crate::platform::find_on_path("bash").unwrap();
+        let script = format!("stty raw -echo; sleep 1; head -c {BYTES} | wc -c");
+        let argv = vec![
+            bash.clone(),
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            script,
+        ];
+        let mut pty = UnixPty::spawn(&bash, &argv, &[], 24, 80).unwrap();
+        // Let `stty` take effect before the burst, as a shell at a prompt has.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        pty.pty_write(&vec![b'x'; BYTES]);
+        assert!(
+            !pty.pending_input.borrow().is_empty(),
+            "the burst fit the kernel queue; the test no longer exercises the backlog"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut output = Vec::new();
+        let mut buf = [0u8; 4096];
+        while std::time::Instant::now() < deadline
+            && !String::from_utf8_lossy(&output).contains(&BYTES.to_string())
+        {
+            let (ready, _) = pty.poll(50);
+            if ready {
+                let n = pty.read_pty(&mut buf);
+                if n > 0 {
+                    output.extend_from_slice(&buf[..n as usize]);
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&output).into_owned();
+        pty.close();
+        unsafe { libc::kill(pty.child_pid, libc::SIGKILL) };
+        pty.try_wait();
+        assert!(text.contains(&BYTES.to_string()), "child counted: {text:?}");
+        assert!(pty.pending_input.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod waker_tests {
+    use super::*;
+
+    /// #226: a wake from another thread ends a long poll at once, and the
+    /// wake is consumed so the next poll sleeps again.
+    #[test]
+    fn another_thread_ends_a_long_poll() {
+        let sh = crate::platform::find_on_path("sh").unwrap();
+        let argv = vec![sh.clone(), "-c".into(), "stty -echo; sleep 30".into()];
+        let mut pty = UnixPty::spawn(&sh, &argv, &[], 24, 80).unwrap();
+        // The test process's stdin may be at EOF, which polls as always
+        // readable; leave it out as the loop does for a spent stdin.
+        pty.stdin_dead.set(true);
+        // Let the child settle so it produces no output during the test.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut buf = [0u8; 4096];
+        while pty.poll(0).0 && pty.read_pty(&mut buf) > 0 {}
+
+        let waker = pty.waker();
+        let started = std::time::Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waker.wake();
+        });
+        pty.poll(10_000);
+        let woke_after = started.elapsed();
+        thread.join().unwrap();
+
+        let started = std::time::Instant::now();
+        pty.poll(200);
+        let idle = started.elapsed();
+        unsafe { libc::kill(pty.child_pid, libc::SIGKILL) };
+        pty.close();
+        let _ = pty.try_wait();
+        assert!(
+            woke_after < std::time::Duration::from_secs(2),
+            "{woke_after:?}"
+        );
+        assert!(idle >= std::time::Duration::from_millis(150), "{idle:?}");
     }
 }
 
