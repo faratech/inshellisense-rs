@@ -901,7 +901,9 @@ mod tests {
             ("ZDOTDIR".to_owned(), home.clone()),
             ("HISTFILE".to_owned(), format!("{home}/hist")),
         ];
-        let argv = vec![zsh.clone(), "-i".to_owned()];
+        // `-d`: no global rc files. A distribution's zshrc may run compinit,
+        // which stops to ask about insecure directories and eats the input.
+        let argv = vec![zsh.clone(), "-d".to_owned(), "-i".to_owned()];
         let mut pty = UnixPty::spawn(&zsh, &argv, &env, 24, 80).unwrap();
         let mut output = Vec::new();
         let prompts = |n: usize| move |out: &[u8]| occurrences(out, PROMPT_END) >= n;
