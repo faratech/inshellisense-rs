@@ -457,7 +457,7 @@ where
     // too, but instantiates the target type once per deserializer and grew
     // the binary by 125 KB for an 8% faster parse.
     #[derive(Deserialize)]
-    #[serde(untagged)]
+    #[serde(untagged, expecting = "expected a name or a list of names")]
     enum V {
         Many(Vec<String>),
         One(String),

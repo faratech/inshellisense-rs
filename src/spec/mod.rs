@@ -9,6 +9,7 @@ pub mod filter;
 pub mod model;
 pub mod parser;
 pub mod resolver;
+pub mod validate;
 
 pub use model::{
     Arg, CacheSpec, CacheStrategy, FilterStrategy, Generator, LoadSpec, Opt, ParserDirectives,
@@ -20,9 +21,6 @@ pub use resolver::{ResolveResult, resolve};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-
-/// Cap for a single on-disk spec file read from a user spec dir (#103).
-const MAX_DISK_SPEC_BYTES: u64 = 16 * 1024 * 1024;
 
 /// `get(&self)` hands out `&Subcommand` borrowed from inside the map while
 /// only holding a shared borrow of the Registry, so `Subcommand` must be
@@ -60,6 +58,7 @@ pub struct RootMeta {
     pub names: Vec<String>,
     pub icon: Option<String>,
     pub priority: Option<u8>,
+    pub hidden: bool,
 }
 
 impl RootMeta {
@@ -68,6 +67,7 @@ impl RootMeta {
             names: spec.names.clone(),
             icon: spec.icon.clone(),
             priority: spec.priority,
+            hidden: spec.hidden,
         }
     }
 }
@@ -76,8 +76,17 @@ impl RootMeta {
 #[derive(serde::Deserialize, Clone, Copy)]
 struct FrameRef(usize, usize, usize);
 
-/// One spec in the index: (frame, offset, length, root names, icon, priority).
-type IndexedSpec = (usize, usize, usize, Vec<String>, Option<String>, Option<u8>);
+/// One spec in the index: (frame, offset, length, root names, icon, priority,
+/// hidden).
+type IndexedSpec = (
+    usize,
+    usize,
+    usize,
+    Vec<String>,
+    Option<String>,
+    Option<u8>,
+    bool,
+);
 
 #[derive(serde::Deserialize)]
 struct BundleIndex {
@@ -184,6 +193,12 @@ pub struct Registry {
     inner: Mutex<Inner>,
 }
 
+/// `[specs].path` and `INSH_RS_SPECS_DIR`.
+fn configured_dirs() -> Vec<String> {
+    let configured = crate::config::load().specs.path;
+    spec_dirs(configured, std::env::var("INSH_RS_SPECS_DIR").ok())
+}
+
 /// The spec directories in the order they are loaded, in which a later spec
 /// replaces an earlier one: Fig's build and `[specs].path` as configured, then
 /// `INSH_RS_SPECS_DIR` (#205).
@@ -227,8 +242,14 @@ impl Registry {
                 r.insert(spec);
             }
         }
-        r.load_configured_json_dirs();
-        r.load_toml_dir();
+        let mut problems = Vec::new();
+        for dir in configured_dirs() {
+            problems.append(&mut r.load_spec_dir(std::path::Path::new(&dir)));
+        }
+        problems.append(&mut r.load_toml_dir());
+        for problem in problems {
+            crate::notice::warn(format!("is: {problem}"));
+        }
         if coreutils && let Some(coreutils) = crate::coreutils::detect() {
             r.add_coreutils(coreutils);
         }
@@ -269,7 +290,7 @@ impl Registry {
         let inner = self.inner_mut();
         inner.frames = index.frames;
         inner.frame_data = frame_data;
-        for (key, (frame, offset, len, names, icon, priority)) in index.specs {
+        for (key, (frame, offset, len, names, icon, priority, hidden)) in index.specs {
             for alias in names.iter().skip(1) {
                 // `dotnet/dotnet-test` is also called `test`, but only below
                 // `dotnet` (#239).
@@ -283,6 +304,7 @@ impl Registry {
                     names,
                     icon,
                     priority,
+                    hidden,
                 },
             );
             inner
@@ -291,23 +313,14 @@ impl Registry {
         }
     }
 
-    fn load_configured_json_dirs(&mut self) {
-        let configured = crate::config::load().specs.path;
-        let extra = std::env::var("INSH_RS_SPECS_DIR").ok();
-        for dir in spec_dirs(configured, extra) {
-            self.load_disk_specs(std::path::Path::new(&dir));
-        }
-    }
-
-    /// Load JSON specs from `root`, overriding anything already registered.
-    /// Lets callers (notably tests) point at a spec directory explicitly
-    /// instead of mutating the process-global `INSH_RS_SPECS_DIR`.
-    pub fn load_spec_dir(&mut self, root: &std::path::Path) {
-        self.load_disk_specs(root);
-    }
-
-    fn load_disk_specs(&mut self, root: &std::path::Path) {
-        Self::walk_disk(root, root, self, &mut BTreeSet::new());
+    /// Load JSON specs from `root`, overriding anything already registered,
+    /// and say which files could not be used. Lets callers (notably tests)
+    /// point at a spec directory explicitly instead of mutating the
+    /// process-global `INSH_RS_SPECS_DIR`.
+    pub fn load_spec_dir(&mut self, root: &std::path::Path) -> Vec<String> {
+        let mut problems = Vec::new();
+        Self::walk_disk(root, root, self, &mut BTreeSet::new(), &mut problems);
+        problems
     }
 
     fn walk_disk(
@@ -315,6 +328,7 @@ impl Registry {
         dir: &std::path::Path,
         reg: &mut Registry,
         ancestors: &mut BTreeSet<std::path::PathBuf>,
+        problems: &mut Vec<String>,
     ) {
         let Ok(identity) = std::fs::canonicalize(dir) else {
             return;
@@ -325,7 +339,7 @@ impl Registry {
         if !ancestors.insert(identity.clone()) {
             return;
         }
-        Self::walk_disk_entries(root, dir, reg, ancestors);
+        Self::walk_disk_entries(root, dir, reg, ancestors, problems);
         ancestors.remove(&identity);
     }
 
@@ -334,6 +348,7 @@ impl Registry {
         dir: &std::path::Path,
         reg: &mut Registry,
         ancestors: &mut BTreeSet<std::path::PathBuf>,
+        problems: &mut Vec<String>,
     ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -347,19 +362,14 @@ impl Registry {
             // follow symlink metadata only when needed, rather than statting
             // every JSON file just to decide whether it is a directory.
             if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
-                Self::walk_disk(root, &path, reg, ancestors);
+                Self::walk_disk(root, &path, reg, ancestors, problems);
             } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                // #103: a FIFO/device in a spec dir blocked forever.
-                let Some(raw) = crate::generator::read_bounded_file(&path, MAX_DISK_SPEC_BYTES)
-                else {
-                    continue;
-                };
-                let Ok(bytes) = String::from_utf8(raw) else {
-                    continue;
-                };
-                let Ok(spec) = serde_json::from_str::<Subcommand>(&bytes) else {
-                    crate::notice::warn(format!("is: failed to parse {}", path.display()));
-                    continue;
+                let spec = match validate::read_spec(&path) {
+                    Ok(spec) => spec,
+                    Err(e) => {
+                        problems.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
                 };
                 if let Ok(rel) = path.strip_prefix(root) {
                     // Registry keys always join nested levels with `/`,
@@ -379,6 +389,9 @@ impl Registry {
                         reg.inner_mut().specs.insert(key, Box::new(spec));
                         continue;
                     }
+                }
+                if spec.names.is_empty() {
+                    problems.push(format!("{}: the spec has no name", path.display()));
                 }
                 reg.insert(spec);
             }
@@ -568,32 +581,33 @@ impl Registry {
             .insert(name.to_string(), LazyEntry::Owned(json.as_bytes().to_vec()));
     }
 
-    fn load_toml_dir(&mut self) {
-        let Some(dir) = crate::paths::user_specs_dir() else {
-            return;
-        };
-        let Ok(read_dir) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                continue;
-            }
-            let Some(raw) = crate::generator::read_bounded_file(&path, MAX_DISK_SPEC_BYTES) else {
-                continue;
-            };
-            let Ok(src) = String::from_utf8(raw) else {
-                continue;
-            };
-            match toml::from_str::<Subcommand>(&src) {
-                Ok(spec) => self.insert(spec),
-                Err(e) => {
-                    crate::notice::warn(format!("is: failed to load {}: {e}", path.display()))
+    fn load_toml_dir(&mut self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for path in toml_specs() {
+            match validate::read_spec(&path) {
+                Ok(spec) if spec.names.is_empty() => {
+                    problems.push(format!("{}: the spec has no name", path.display()));
                 }
+                Ok(spec) => self.insert(spec),
+                Err(e) => problems.push(format!("{}: {e}", path.display())),
             }
         }
+        problems
     }
+}
+
+/// The user's own specs in TOML.
+fn toml_specs() -> Vec<std::path::PathBuf> {
+    let entries = crate::paths::user_specs_dir().and_then(|dir| std::fs::read_dir(dir).ok());
+    let mut paths: Vec<_> = entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "toml"))
+        .collect();
+    paths.sort();
+    paths
 }
 
 #[cfg(test)]
@@ -638,7 +652,7 @@ mod tests {
                 decompress_frame(&frames[start..start + compressed], raw).unwrap()
             })
             .collect();
-        for (key, (frame, offset, len, names, _, _)) in &index.specs {
+        for (key, (frame, offset, len, names, ..)) in &index.specs {
             let bytes = &decoded[*frame][*offset..offset + len];
             let raw: &serde_json::value::RawValue =
                 serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("{key}: {e}"));
@@ -661,6 +675,26 @@ mod tests {
         }
         assert!(reg.root_meta("no-such-command").is_none());
         assert!(reg.root_meta("esbuild").unwrap().icon.is_some());
+    }
+
+    /// #298: a file that cannot be used is named, with the reason.
+    #[test]
+    fn spec_directories_report_what_they_could_not_load() {
+        let dir = crate::test_support::unique_temp_dir("spec-problems");
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        write("good.json", r#"{"name": "good"}"#);
+        write("bad.json", "{\n  \"names\": 5\n}");
+        write("nameless.json", r#"{"description": "whose?"}"#);
+        let mut registry = Registry::default();
+        let problems = registry.load_spec_dir(&dir).join("\n");
+        assert!(registry.get("good").is_some());
+        assert_eq!(problems.lines().count(), 2, "{problems}");
+        assert!(
+            problems.contains("bad.json: expected a name or a list of names at line"),
+            "{problems}"
+        );
+        assert!(problems.contains("nameless.json: the spec has no name"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The cached name list follows every mutation.

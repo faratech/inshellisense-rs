@@ -107,6 +107,7 @@ pub fn run() -> Result<()> {
         errors += report_missing_home();
     }
     errors += check_config_file();
+    errors += check_spec_files();
 
     // Informational suffix
     println!();
@@ -190,6 +191,26 @@ fn check_config_file() -> i32 {
         return 0;
     }
     eprintln!("{red_bullet} configuration problems:");
+    for problem in &problems {
+        eprintln!("  {red_dash} {problem}");
+    }
+    1
+}
+
+/// Suite 6 — a spec that cannot be used is skipped at runtime.
+fn check_spec_files() -> i32 {
+    let Palette {
+        green_check,
+        red_bullet,
+        red_dash,
+        ..
+    } = palette();
+    let problems = crate::spec::validate::check_user_specs();
+    if problems.is_empty() {
+        println!("{green_check} your own specs valid");
+        return 0;
+    }
+    eprintln!("{red_bullet} problems in your own specs:");
     for problem in &problems {
         eprintln!("  {red_dash} {problem}");
     }

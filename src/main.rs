@@ -191,6 +191,7 @@ pub fn main() -> Result<()> {
                     match rest.get(2).map(|s| s.as_str()) {
                         None => print_specs_help(),
                         Some("list") => print_specs_list_help(),
+                        Some("validate" | "install") => print_specs_help(),
                         Some("help" | "-h" | "--help") => print_specs_help(),
                         Some(other) => {
                             eprintln!("is specs: unknown subcommand `{}`", other);
@@ -206,6 +207,24 @@ pub fn main() -> Result<()> {
                     }
                     let (plain, shell) = parse_specs_list_args("specs list", &rest[1..])?;
                     commands::specs::list(plain, shell)
+                }
+                command @ ("validate" | "install") => {
+                    if has_help_flag(&rest[1..]) {
+                        print_specs_help();
+                        return Ok(());
+                    }
+                    let [_, _, operand] = rest.as_slice() else {
+                        let operand = if command == "validate" {
+                            "PATH"
+                        } else {
+                            "NAME"
+                        };
+                        anyhow::bail!("is specs {command}: expected one <{operand}>");
+                    };
+                    match command {
+                        "validate" => commands::specs::validate(std::path::Path::new(operand)),
+                        _ => commands::specs::install(operand),
+                    }
                 }
                 other => {
                     eprintln!("is specs: unknown subcommand `{}`", other);
@@ -722,8 +741,11 @@ fn print_specs_help() {
 Usage: is specs [OPTIONS] [COMMAND]
 
 Commands:
-  list [options]  List the names of all available specs
-  help [command]  Print help for a specs subcommand
+  list [options]   List the names of all available specs
+  validate <PATH>  Check a JSON or TOML spec, or every one below a directory
+  install <NAME>   For scripts written for upstream: aws, az and gcloud are
+                   always bundled here
+  help [command]   Print help for a specs subcommand
 
 Options:
   -h, --help  Print this help"

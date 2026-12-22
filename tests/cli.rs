@@ -967,3 +967,55 @@ fn uninstall_names_the_lines_it_cannot_remove() {
     }
     std::fs::remove_dir_all(home).ok();
 }
+
+/// #297
+#[test]
+fn specs_validate_and_install() {
+    let home = temp_dir("specs-validate");
+    let run = |args: &[&str]| {
+        let output = run_with_home(&home, args);
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.success(), String::from_utf8(text).unwrap())
+    };
+    let write = |name: &str, text: &str| {
+        let path = home.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let good = write(
+        "good.toml",
+        "names = [\"tool\"]\n[[subcommands]]\nnames = [\"run\"]\n",
+    );
+    let (ok, text) = run(&["specs", "validate", &good]);
+    assert!(ok && text.contains("valid"), "{text}");
+    let bad = write(
+        "bad.json",
+        "{\"name\": \"x\", \"subcommands\": [{\"name\": \"a\", \"options\": [{}]}]}",
+    );
+    let (ok, text) = run(&["specs", "validate", &bad]);
+    assert!(
+        !ok && text.contains("spec.subcommands[0].options[0]: has no name"),
+        "{text}"
+    );
+    let broken = write("broken.json", "{\n\"names\": [}");
+    let (ok, text) = run(&["specs", "validate", &broken]);
+    assert!(!ok && text.contains("line 2"), "{text}");
+    // A directory, and what doctor has to say about it.
+    let dir = home.to_str().unwrap();
+    let (ok, text) = run(&["specs", "validate", dir]);
+    assert!(!ok && text.contains("2 problems found"), "{text}");
+    let output = isolated_cmd(&home)
+        .arg("doctor")
+        .env("INSH_RS_SPECS_DIR", dir)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("broken.json: "), "{text}");
+    assert!(!run(&["specs", "validate"]).0);
+    assert!(!run(&["specs", "validate", "spec.ts"]).0);
+
+    let (ok, text) = run(&["specs", "install", "aws"]);
+    assert!(ok && text.contains("already bundled"), "{text}");
+    assert!(!run(&["specs", "install", "nope"]).0);
+    std::fs::remove_dir_all(home).ok();
+}

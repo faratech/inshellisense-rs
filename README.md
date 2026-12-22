@@ -100,6 +100,7 @@ is start --ui popup         # popup UI instead of the default hybrid
 is start --shell zsh        # wrap a specific shell
 is doctor                   # health checks + resolved configuration
 is specs list               # enumerate loaded commands
+is specs validate my.toml   # check a spec of your own, or a directory of them
 is complete 'git ch'        # offline query → JSON (upstream's schema)
 is complete 'git ch' --text # offline query → just the ghost-text tail
 is init bash                # print the init snippet for ~/.bashrc
@@ -151,6 +152,8 @@ and snake_case keys are accepted; unknown keys are reported by `is doctor`.
 # Values shown are the defaults.
 ui              = "hybrid"   # "ghost" | "popup" | "hybrid"
 max_suggestions = 5
+suggestion_boundary_action = "wait" # at the first and last suggestion: "wait",
+                             # "wrap" around, or "exit" to the shell's history
 use_nerd_font   = false      # Nerd Font glyphs instead of emoji in the popup
 use_aliases     = false      # resolve shell aliases before completing
 
@@ -159,7 +162,7 @@ description_height = 5      # text rows, minimum 1
 truncate_descriptions = true # set false to let descriptions grow to fit
 
 [specs]
-path = ["/extra/spec/dir"]
+path = ["/extra/spec/dir"]  # later ones win; relative to this file, ~/ works
 
 [bindings]
 next_suggestion     = { key = "down",   shift = false, control = false }

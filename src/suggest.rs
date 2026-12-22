@@ -286,7 +286,7 @@ impl Engine {
 
         if !result.from_option && (trailing_space || completing_name) {
             for s in &result.subcommand.subcommands {
-                if s.hidden {
+                if s.hidden && !s.names.contains(&partial) {
                     continue;
                 }
                 // Upstream picks the longest name when there's no
@@ -330,7 +330,7 @@ impl Engine {
                 .flat_map(|opt| &opt.exclusive_on)
                 .collect();
             for opt in &result.persistent_options {
-                if opt.hidden {
+                if opt.hidden && !opt.names.contains(&partial) {
                     continue;
                 }
                 // Respect exclusive_on: if any of this option's names has
@@ -498,6 +498,10 @@ impl Engine {
             let Some(root) = self.registry.root_meta(name) else {
                 continue;
             };
+            // Only what was typed in full, as upstream has it (#188).
+            if root.hidden && name != partial {
+                continue;
+            }
             out.push(Suggestion {
                 name: name.clone(),
                 all_names: root.names,
@@ -558,22 +562,22 @@ fn filter_and_rank(
         true
     });
 
-    // Stable sort by EXACT-case prefix matches first, then priority DESC.
-    // Both `-L` and `-l` still appear (case-insensitive filter, like
-    // upstream), but typing `-l` ranks `-l` above even a higher-priority
-    // `-L` so the exact case the user typed is the active/ghost selection
-    // (GH issue #2). Preserves Fig spec declaration order for items with
-    // equal priority (matching upstream suggestion.ts:372/427).
-    candidates.sort_by(|a, b| {
-        let pa = a.priority.unwrap_or(50);
-        let pb = b.priority.unwrap_or(50);
-        let ea = a.name.starts_with(partial);
-        let eb = b.name.starts_with(partial);
-        eb.cmp(&ea).then_with(|| pb.cmp(&pa))
-    });
+    // Upstream's order: what was typed in full first, then by priority. The
+    // sort is stable, so equals keep the order of the spec.
+    let rank = |c: &Suggestion| {
+        let priority = c.priority.unwrap_or(50);
+        (is_exact(c, partial), priority)
+    };
+    candidates.sort_by_key(|c| std::cmp::Reverse(rank(c)));
 
     rank_matching_paths(&mut candidates, partial, &path_query);
     dedup_by_name(candidates)
+}
+
+/// Is `partial` the whole of one of its names?
+fn is_exact(candidate: &Suggestion, partial: &str) -> bool {
+    let name = candidate.match_name.as_ref().unwrap_or(&candidate.name);
+    !partial.is_empty() && (name == partial || candidate.all_names.iter().any(|n| n == partial))
 }
 
 /// Reorder path slots within each group of the stable sort above.
@@ -583,7 +587,7 @@ fn rank_matching_paths(candidates: &mut [Suggestion], partial: &str, query: &str
     }
     for group in candidates.chunk_by_mut(|a, b| {
         a.priority.unwrap_or(50) == b.priority.unwrap_or(50)
-            && a.name.starts_with(partial) == b.name.starts_with(partial)
+            && is_exact(a, partial) == is_exact(b, partial)
     }) {
         let paths: Vec<_> = group
             .iter()
@@ -905,7 +909,7 @@ fn _first_arg(s: &Subcommand) -> Option<&crate::spec::model::Arg> {
 #[cfg(test)]
 mod pick_primary_tests {
     use super::{Engine, Registry, Subcommand, pick_primary};
-    use super::{Suggestion, SuggestionType, rank_matching_paths};
+    use super::{FilterStrategy, Suggestion, SuggestionType, filter_and_rank};
     use crate::shell::Shell;
 
     #[test]
@@ -917,7 +921,7 @@ mod pick_primary_tests {
             ..Default::default()
         };
         use SuggestionType::{File, Folder, Subcommand};
-        let mut candidates = [
+        let candidates = vec![
             entry("dir/spare", File, 56),
             entry("dir/stale", File, 55),
             entry("dir/subcommand", Subcommand, 55),
@@ -927,19 +931,17 @@ mod pick_primary_tests {
             entry("dir/S", Folder, 55),
             entry("dir/As", Folder, 55),
         ];
-        rank_matching_paths(&mut candidates, "dir/s", "s");
-        let names = candidates
-            .each_ref()
-            .map(|candidate| candidate.name.as_str());
+        let ranked = filter_and_rank(candidates, FilterStrategy::Prefix, "dir/s");
+        let names: Vec<_> = ranked.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
             [
-                "dir/spare",
                 "dir/s",
+                "dir/spare",
+                "dir/S",
                 "dir/subcommand",
                 "dir/src",
                 "dir/stale",
-                "dir/S",
                 "dir/As",
                 "dir/docs"
             ]
@@ -1330,6 +1332,34 @@ mod resolution_tests {
             {"names":["-b","--beta"],"exclusive_on":["--alpha"]},{"names":["--other"]}]}"#]);
         assert_eq!(names(&engine, "exc -a --"), ["--other"]);
         assert_eq!(names(&engine, "exc -b --"), ["--other"]);
+    }
+
+    /// #294: what was typed in full comes before a higher priority. Paths and
+    /// aliases included.
+    #[test]
+    fn an_exact_match_ranks_first() {
+        let suggestion = |name: &str, priority| Suggestion {
+            name: name.into(),
+            priority: Some(priority),
+            ..Default::default()
+        };
+        let rank = |partial: &str, candidates: Vec<Suggestion>| -> Vec<String> {
+            let ranked = filter_and_rank(candidates, FilterStrategy::Prefix, partial);
+            ranked.into_iter().map(|s| s.name).collect()
+        };
+        let branches = || vec![suggestion("feat/foo-1234", 75), suggestion("feat/foo-", 50)];
+        assert_eq!(rank("feat/foo-", branches())[0], "feat/foo-");
+        assert_eq!(rank("feat/foo", branches())[0], "feat/foo-1234");
+        // The case typed decides between two options, but does not beat a
+        // priority for a mere beginning.
+        let options = || vec![suggestion("-L", 80), suggestion("-l", 50)];
+        assert_eq!(rank("-l", options()), ["-l", "-L"]);
+        let mut aliased = suggestion("ls-files", 10);
+        aliased.all_names = vec!["ls-files".into(), "ls".into()];
+        assert_eq!(
+            rank("ls", vec![suggestion("lsof", 90), aliased])[0],
+            "ls-files"
+        );
     }
 
     /// #188, #189, #191: `hidden`, `requires_subcommand` and `all_names`.
