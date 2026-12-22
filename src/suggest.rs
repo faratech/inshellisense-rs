@@ -67,6 +67,11 @@ impl Engine {
         self.history = history::load_for(shell);
     }
 
+    /// Add the utilities of an installed coreutils to the registry.
+    pub fn add_coreutils(&mut self, coreutils: &'static crate::coreutils::Coreutils) {
+        self.registry.add_coreutils(coreutils);
+    }
+
     /// The history file revision the current snapshot was read at.
     pub fn history_revision(&self) -> Option<std::time::SystemTime> {
         self.history_revision

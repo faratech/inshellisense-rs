@@ -96,10 +96,16 @@ fn palette() -> Palette {
 
 pub fn run() -> Result<()> {
     let mut errors = 0;
-    errors += check_legacy_configs();
-    errors += check_shell_plugins();
-    errors += check_shell_configs();
-    errors += check_runtime_resources();
+    if paths::home().is_some() {
+        errors += check_legacy_configs();
+        errors += check_shell_plugins();
+        errors += check_shell_configs();
+        errors += check_runtime_resources();
+    } else {
+        // Every path those suites look at is below it. Each reported the one
+        // cause in its own way, or as a pass (#208).
+        errors += report_missing_home();
+    }
     errors += check_config_file();
 
     // Informational suffix
@@ -110,6 +116,19 @@ pub fn run() -> Result<()> {
         std::process::exit(errors);
     }
     Ok(())
+}
+
+fn report_missing_home() -> i32 {
+    let Palette {
+        red_bullet,
+        yellow,
+        reset,
+        ..
+    } = palette();
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    eprintln!("{red_bullet} {var} is not set to an absolute path");
+    eprintln!("{yellow}  shell profiles, init files and runtime resources were not checked{reset}");
+    1
 }
 
 /// Suite 4 — the `~/.inshellisense/` tree must be complete and current.
@@ -418,57 +437,16 @@ fn shell_plugin_status() -> PluginStatus {
             without.push(shell);
             continue;
         }
-        if !plugin_is_last(shell, &contents) {
+        if !crate::shell_init::installed_last(shell, &contents) {
             bad.push(shell);
         }
     }
     (without, bad, unreadable, dynamic)
 }
 
-fn insh_rs_marker() -> &'static str {
-    // Whatever string is unique to our install snippet. Matches the
-    // MARKER constant in src/shell_init.rs.
-    crate::shell_init::wrapper_marker()
-}
-
 fn has_insh_rs_plugin(shell: Shell, contents: &[u8]) -> bool {
     crate::shell_init::has_wrapper_block(contents)
         || crate::shell_init::has_source_line(shell, contents)
-}
-
-fn plugin_is_last(shell: Shell, contents: &[u8]) -> bool {
-    // The last-line checks are textual; a non-UTF-8 profile is still
-    // diagnosable because the markers themselves are ASCII.
-    let text = String::from_utf8_lossy(contents);
-    let source_marker = crate::shell_init::source_marker(shell);
-    let wrapper_ok = crate::shell_init::has_wrapper_block(contents)
-        && is_last_non_whitespace(&text, insh_rs_marker());
-    let source_ok = crate::shell_init::has_source_line(shell, contents)
-        && is_last_non_whitespace_line(&text, &source_marker);
-    wrapper_ok || source_ok
-}
-
-fn is_last_non_whitespace(contents: &str, marker: &str) -> bool {
-    let Some(idx) = contents.rfind(marker) else {
-        return false;
-    };
-    // Find the end of the block (the closing MARKER_END).
-    let after = &contents[idx + marker.len()..];
-    let end_marker = "# <<< inshellisense-rs init <<<";
-    let Some(end_rel) = after.find(end_marker) else {
-        // Open marker without close — treat as corrupt
-        return false;
-    };
-    let tail = &after[end_rel + end_marker.len()..];
-    tail.chars().all(|c| c.is_whitespace())
-}
-
-fn is_last_non_whitespace_line(contents: &str, marker: &str) -> bool {
-    let Some(idx) = contents.rfind(marker) else {
-        return false;
-    };
-    let tail = &contents[idx + marker.len()..];
-    tail.chars().all(|c| c.is_whitespace())
 }
 
 // Keep the old doctor exposed under a different name for backwards compat
@@ -533,22 +511,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn last_line_check_positive() {
-        let s =
-            "foo\nbar\n# >>> inshellisense-rs init >>>\nline\n# <<< inshellisense-rs init <<<\n";
-        assert!(is_last_non_whitespace(s, "# >>> inshellisense-rs init >>>"));
-    }
-
-    #[test]
-    fn last_line_check_negative() {
-        let s = "foo\n# >>> inshellisense-rs init >>>\nline\n# <<< inshellisense-rs init <<<\nalias ll=ls\n";
-        assert!(!is_last_non_whitespace(
-            s,
-            "# >>> inshellisense-rs init >>>"
-        ));
-    }
-
     /// A commented-out source line is not an installation. Treating it as one
     /// made doctor report a shell as healthy while nothing was sourced.
     #[test]
@@ -590,14 +552,5 @@ mod tests {
     fn commented_legacy_reference_is_ignored() {
         assert!(is_comment(b"  # source ~/.inshellisense/init/bash/init.sh"));
         assert!(!is_comment(b"source ~/.inshellisense/init/bash/init.sh"));
-    }
-
-    #[test]
-    fn last_line_check_missing_end() {
-        let s = "# >>> inshellisense-rs init >>>\n(no close)\n";
-        assert!(!is_last_non_whitespace(
-            s,
-            "# >>> inshellisense-rs init >>>"
-        ));
     }
 }

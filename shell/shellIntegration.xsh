@@ -33,4 +33,7 @@ $PROMPT_FIELDS['__is_update_cwd'] = __is_update_cwd
 if 'ISTERM_TESTING' in ${...}:
     $PROMPT = "> "
 
-$PROMPT = "{__is_prompt_start}{__is_update_cwd}" + $PROMPT + "{__is_prompt_end}"
+# Loaded twice when ~/.xonshrc has the `is init` line. A marker inside another
+# one is shown as text.
+if "{__is_prompt_start}" not in $PROMPT:
+    $PROMPT = "{__is_prompt_start}{__is_update_cwd}" + $PROMPT + "{__is_prompt_end}"
