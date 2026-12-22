@@ -1,4 +1,4 @@
-const completionSpec: Fig.Spec = {
+const completionSpec = {
   name: "query-term",
   args: {
     generators: [
@@ -6,8 +6,8 @@ const completionSpec: Fig.Spec = {
       {
         script: ["printf", "c"],
         splitOn: "\n",
-        trigger: (next, previous) => next !== previous,
-        getQueryTerm: (token) => token.slice(1),
+        trigger: (next: string, previous: string) => next !== previous,
+        getQueryTerm: (token: string) => token.slice(1),
       },
     ],
     suggestions: [{ name: "secret", hidden: true }, "shown"],
