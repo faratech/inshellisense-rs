@@ -77,6 +77,12 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// Where shells other than bash and zsh keep their history:
+/// `$XDG_DATA_HOME` or `~/.local/share`.
+pub fn data_dir() -> Option<PathBuf> {
+    absolute_dir_var("XDG_DATA_HOME").or_else(|| home().map(|h| h.join(".local").join("share")))
+}
+
 /// `~/.inshellisense/` — the resource root.
 pub fn resource_root() -> Option<PathBuf> {
     home().map(|h| h.join(".inshellisense"))
