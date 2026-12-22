@@ -107,8 +107,8 @@ impl Shell {
                 args.push("-NoExit".into());
                 args.push("-Command".into());
                 args.push(format!(
-                    "try {{ . \"{}\" }} catch {{}}",
-                    path_of("shellIntegration.ps1")
+                    "try {{ . '{}' }} catch {{}}",
+                    crate::resources::quote_pwsh(&path_of("shellIntegration.ps1"))
                 ));
             }
             Shell::Xonsh => {
@@ -127,7 +127,10 @@ impl Shell {
             }
             Shell::Nu => {
                 args.push("--execute".into());
-                args.push(format!("source `{}`", path_of("shellIntegration.nu")));
+                args.push(format!(
+                    "source \"{}\"",
+                    crate::resources::quote_nu(&path_of("shellIntegration.nu"))
+                ));
             }
             #[cfg(windows)]
             Shell::Cmd => {
@@ -203,45 +206,58 @@ impl Shell {
     }
 }
 
-/// Detect the active shell from environment variables, falling back to
-/// parent-process inspection if none are set. Port of `inferShell` at
-/// upstream inshellisense's `src/utils/shell.ts:173-200`.
-pub fn detect() -> Shell {
-    if std::env::var("NU_VERSION").is_ok() {
-        return Shell::Nu;
-    }
-    if std::env::var("XONSHRC").is_ok() || std::env::var("XONSH_INTERACTIVE").is_ok() {
-        return Shell::Xonsh;
-    }
-    if std::env::var("FISH_VERSION").is_ok() {
-        return Shell::Fish;
-    }
-    if std::env::var("ZSH_VERSION").is_ok() {
-        return Shell::Zsh;
-    }
-    if std::env::var("BASH_VERSION").is_ok() {
-        return Shell::Bash;
-    }
-    if let Ok(shell_env) = std::env::var("SHELL") {
-        // Extract the binary name from the path. Handle both `/`
-        // (Unix, MSYS2) and `\` (Windows) separators, and strip
-        // a trailing `.exe` if present.
-        let name = shell_env
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("")
-            .strip_suffix(".exe")
-            .unwrap_or(shell_env.rsplit(['/', '\\']).next().unwrap_or(""));
-        match name {
-            "bash" => return Shell::Bash,
-            "zsh" => return Shell::Zsh,
-            "fish" => return Shell::Fish,
-            "pwsh" => return Shell::Pwsh,
-            "powershell" => return Shell::Powershell,
-            "xonsh" => return Shell::Xonsh,
-            "nu" => return Shell::Nu,
-            _ => {}
+impl Shell {
+    /// The shell behind a process name or the path of its executable:
+    /// `/usr/bin/zsh`, `-bash` (a login shell), `pwsh.exe`.
+    fn from_program(program: &str) -> Option<Self> {
+        let name = program.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        match name.strip_prefix('-').unwrap_or(name) {
+            "bash" => Some(Shell::Bash),
+            "zsh" => Some(Shell::Zsh),
+            "fish" => Some(Shell::Fish),
+            "pwsh" => Some(Shell::Pwsh),
+            "powershell" => Some(Shell::Powershell),
+            "xonsh" => Some(Shell::Xonsh),
+            "nu" => Some(Shell::Nu),
+            #[cfg(windows)]
+            "cmd" => Some(Shell::Cmd),
+            _ => None,
         }
+    }
+}
+
+/// Detect the shell we were run from. Port of `inferShell` at upstream
+/// inshellisense's `src/utils/shell.ts:173-200`.
+pub fn detect() -> Shell {
+    detect_from(crate::platform::parent_process_name().as_deref(), |name| {
+        std::env::var(name).ok()
+    })
+}
+
+/// The process that ran us is the best evidence (#288): `$SHELL` is the login
+/// shell, whichever one is in use, and the version variables are either not
+/// exported at all or inherited from a shell further out.
+fn detect_from(parent: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Shell {
+    if let Some(shell) = parent.and_then(Shell::from_program) {
+        return shell;
+    }
+    // Set but empty, as a CI job or parent process leaves it, is not set (#204).
+    let var = |name| var(name).filter(|value| !value.trim().is_empty());
+    for (name, shell) in [
+        ("NU_VERSION", Shell::Nu),
+        ("XONSHRC", Shell::Xonsh),
+        ("XONSH_INTERACTIVE", Shell::Xonsh),
+        ("FISH_VERSION", Shell::Fish),
+        ("ZSH_VERSION", Shell::Zsh),
+        ("BASH_VERSION", Shell::Bash),
+    ] {
+        if var(name).is_some() {
+            return shell;
+        }
+    }
+    if let Some(shell) = var("SHELL").as_deref().and_then(Shell::from_program) {
+        return shell;
     }
     // Fallback: platform-specific default.
     #[cfg(windows)]
@@ -263,22 +279,67 @@ pub fn detect() -> Shell {
 mod tests {
     use super::*;
 
+    fn detected(parent: Option<&str>, vars: &[(&str, &str)]) -> Shell {
+        detect_from(parent, |name| {
+            let (_, value) = vars.iter().find(|(known, _)| *known == name)?;
+            Some(value.to_string())
+        })
+    }
+
     #[test]
-    fn detect_from_zsh_version() {
-        // Use an internal helper form: set env temporarily per-thread.
-        // `cargo test` parallelizes tests; use a unique name to avoid
-        // collisions. We cheat here and only test the happy fallback.
-        unsafe {
-            std::env::remove_var("NU_VERSION");
-            std::env::remove_var("XONSHRC");
-            std::env::remove_var("FISH_VERSION");
-            std::env::remove_var("BASH_VERSION");
-            std::env::set_var("ZSH_VERSION", "5.9");
+    fn detection_uses_the_environment_without_a_shell_for_a_parent() {
+        assert_eq!(
+            detected(None, &[("ZSH_VERSION", "5.9"), ("SHELL", "/bin/bash")]),
+            Shell::Zsh
+        );
+        assert_eq!(
+            detected(Some("cargo"), &[("SHELL", r"C:\Git\usr\bin\fish.exe")]),
+            Shell::Fish
+        );
+    }
+
+    /// #288: fish does not export `FISH_VERSION`, so fish under
+    /// `SHELL=/bin/bash` was taken for bash.
+    #[test]
+    fn the_parent_process_decides_which_shell_it_is() {
+        for (parent, shell) in [
+            ("fish", Shell::Fish),
+            ("-zsh", Shell::Zsh),
+            ("/usr/local/bin/nu", Shell::Nu),
+            ("PowerShell.EXE", Shell::Powershell),
+        ] {
+            let vars = [("SHELL", "/bin/bash"), ("BASH_VERSION", "5.2")];
+            assert_eq!(detected(Some(parent), &vars), shell, "{parent}");
         }
-        assert_eq!(detect(), Shell::Zsh);
-        unsafe {
-            std::env::remove_var("ZSH_VERSION");
-        }
+    }
+
+    /// #204: `NU_VERSION=` made `is start` look for a shell that is not there.
+    #[test]
+    fn empty_shell_variables_are_ignored() {
+        let empty = [
+            ("NU_VERSION", ""),
+            ("XONSHRC", " "),
+            ("FISH_VERSION", ""),
+            ("ZSH_VERSION", ""),
+            ("SHELL", "/bin/zsh"),
+        ];
+        assert_eq!(detected(None, &empty), Shell::Zsh);
+    }
+
+    /// #167: the path is data, whatever characters it has.
+    #[test]
+    fn powershell_and_nu_targets_quote_the_path() {
+        let dir = std::path::Path::new("/tmp/it's \"$HOME`x");
+        let command = |shell: Shell| shell.spawn_target(dir, dir, false).args.pop().unwrap();
+        assert_eq!(
+            command(Shell::Pwsh).replace('\\', "/"),
+            "try { . '/tmp/it''s \"$HOME`x/shellIntegration.ps1' } catch {}"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            command(Shell::Nu),
+            "source \"/tmp/it's \\\"$HOME`x/shellIntegration.nu\""
+        );
     }
 
     #[test]

@@ -711,19 +711,35 @@ static BACKGROUND_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::ne
 ///
 /// `test` makes the child shell render a deterministic `> ` prompt, which is
 /// what `is start -T` and the parity harness rely on.
+///
+/// Returns only if no session came about. The end of one ends the process,
+/// with the status of the shell.
 pub fn run_wrapped(
     shell: Shell,
     login: bool,
     ui_override: Option<UiMode>,
     test: bool,
 ) -> Result<()> {
-    // Without a terminal on stdin there is nothing to wrap. Checked before
-    // any work: the alias probe's `bash -i -c` used to reach this point via
-    // the rc snippet and fork a full interactive shell only to give up (#216).
+    crate::notice::hold();
+    let result = run_session(shell, login, ui_override, test);
+    crate::notice::release();
+    result
+}
+
+/// Without a terminal on stdin there is nothing to wrap.
+pub fn check_terminal() -> Result<()> {
     #[cfg(unix)]
     if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         anyhow::bail!("stdin is not an interactive terminal; `is start` must run inside a shell");
     }
+    Ok(())
+}
+
+fn run_session(shell: Shell, login: bool, ui_override: Option<UiMode>, test: bool) -> Result<()> {
+    // Checked before any work: the alias probe's `bash -i -c` used to reach
+    // this point via the rc snippet and fork a full interactive shell only to
+    // give up (#216).
+    check_terminal()?;
 
     // Make sure the vendored shell integration scripts are on disk.
     crate::resources::unpack()?;
@@ -829,34 +845,46 @@ pub fn run_wrapped(
     // critical path so the shell prompt appears instantly.
     let engine: std::sync::Arc<std::sync::RwLock<Option<Engine>>> =
         std::sync::Arc::new(std::sync::RwLock::new(None));
-    let (aliases_tx, aliases_rx) = std::sync::mpsc::channel::<()>();
+    let (additions_tx, additions_rx) = std::sync::mpsc::channel::<()>();
     {
         let engine = engine.clone();
         let alias_shell = shell;
         let use_aliases = cfg.use_aliases;
         let waker = waker.clone();
         thread::spawn(move || {
-            let registry = Registry::new_with_defaults();
+            // Publish the specs first, so that commands complete right away.
+            // The history file, the search for coreutils on PATH, and above
+            // all the aliases, for which a shell reads the user's rc files,
+            // take longer and are added as they come in (#293).
+            let mut built = Engine::new(Registry::new_with_options(false), Vec::new());
             // Seed the snapshot from the WRAPPED shell, not the parent's.
             // Note the revision first, so a write racing the read is seen
             // at the next prompt; without it the first prompt always
             // reloaded what was just read (#231).
             let revision = history::revision(alias_shell);
-            let hist = history::load_for(alias_shell);
-            let mut built = Engine::new(registry, Vec::new());
-            built.set_history(hist, revision);
+            built.set_history(Vec::new(), revision);
             built.set_shell(alias_shell);
-            // Publish first, then decorate with aliases: loading them spawns
-            // an interactive shell that sources the user's rc files, and a
-            // slow or blocking rc file must not leave `is start` without any
-            // suggestions at all. Commands complete right away; shortcut
-            // aliases arrive shortly after.
             if let Ok(mut slot) = engine.write() {
                 *slot = Some(built);
             }
             waker.wake();
+            let hist = history::load_for(alias_shell);
+            let coreutils = crate::coreutils::detect();
+            if let Ok(mut slot) = engine.write()
+                && let Some(published) = slot.as_mut()
+            {
+                // Unless a newer one was read in the meantime.
+                if published.history_revision() == revision {
+                    published.set_history(hist, revision);
+                }
+                if let Some(coreutils) = coreutils {
+                    published.add_coreutils(coreutils);
+                }
+            }
+            let _ = additions_tx.send(());
+            waker.wake();
             if use_aliases && load_engine_aliases(&engine, || crate::alias::load(alias_shell)) {
-                let _ = aliases_tx.send(());
+                let _ = additions_tx.send(());
                 waker.wake();
             }
         });
@@ -888,6 +916,18 @@ pub fn run_wrapped(
         &render_cfg,
         crate::render::popup::IconSet::from_config(cfg.use_nerd_font),
     );
+
+    // What was wrong with the config files, now that nothing clears the screen
+    // any more. The tracker sees it too, or it would have the cursor too high.
+    // ConPTY paints its own screen over ours, so there it waits for the end.
+    #[cfg(unix)]
+    for notice in crate::notice::take() {
+        for line in notice.lines() {
+            let line = format!("{}\r\n", strip_control_chars(line));
+            out.write_all(line.as_bytes()).ok();
+            tracker.feed(line.as_bytes(), &[]);
+        }
+    }
 
     // Shared suggestion state.
     let mut pending_tail: Option<GhostTail> = None; // ghost mode
@@ -927,6 +967,8 @@ pub fn run_wrapped(
     // Resized behind a full-screen program: ask at the next prompt.
     let mut resync_at_prompt = false;
     let mut stale_popup_since: Option<std::time::Instant> = None;
+    // Has the shell got as far as a prompt?
+    let mut prompted = false;
 
     // The wrapped shell's exit status is ours to report: `is start` then
     // `exit 42` must exit 42, not 0. The child exiting is the only way out
@@ -1012,9 +1054,9 @@ pub fn run_wrapped(
         engine_was_ready = engine_ready;
 
         let mut tick = SuggestionTick::new(engine_just_loaded, false);
-        // The one-shot alias load changes completions for unchanged text.
+        // History, coreutils and aliases change completions for unchanged text.
         // Consume publication before worker responses so old IDs are rejected.
-        if aliases_rx.try_recv().is_ok() {
+        if additions_rx.try_iter().count() > 0 {
             argument_hint = None;
             tick.aliases_published(
                 &mut requests,
@@ -1069,6 +1111,7 @@ pub fn run_wrapped(
                 let prompt_started = osc_events
                     .iter()
                     .any(|(_, e)| matches!(e, ansi::IsEvent::PromptStart));
+                prompted |= prompt_started;
                 if prompt_started {
                     crate::generator::invalidate_token_memo();
                     // Reading and parsing the history file ran right here on
@@ -1415,6 +1458,13 @@ pub fn run_wrapped(
         && let Some(message) = first.take()
     {
         eprintln!("is: a background task failed during this session: {message}");
+    }
+    crate::notice::release();
+    // A shell that failed before its first prompt was no session. The init
+    // file that started us keeps the outer shell then (#281).
+    if child_exit_code != 0 && !prompted {
+        eprintln!("is: {shell_path} exited with status {child_exit_code} before its first prompt");
+        std::process::exit(crate::resources::LAUNCH_FAILED);
     }
     // Exit with the wrapped shell's status. On Windows this also lets the OS
     // tear down ConPTY — calling ClosePseudoConsole explicitly deadlocks and

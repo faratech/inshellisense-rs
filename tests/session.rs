@@ -20,6 +20,8 @@ struct Session {
     reads: usize,
 }
 
+static NEXT_HOME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// What a session starts with.
 #[derive(Default)]
 struct Setup<'a> {
@@ -27,6 +29,7 @@ struct Setup<'a> {
     rc: &'a str,
     history: &'a str,
     files: &'a [&'a str],
+    config: &'a str,
     size: (u16, u16),
 }
 
@@ -37,17 +40,17 @@ fn start(setup: Setup) -> Option<Session> {
         rc,
         history,
         files,
+        config,
         size: (rows, cols),
     } = setup;
     if find_on_path(shell).is_none() {
         eprintln!("skipped: no {shell} on this machine");
         return None;
     }
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let home = std::env::temp_dir().join(format!(
         "is-session-{}-{}",
         std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        NEXT_HOME.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let (rc_file, history_file, prompt) = match shell {
         "zsh" => (".zshrc", ".zsh_history", "PROMPT='$ '\n"),
@@ -67,6 +70,9 @@ fn start(setup: Setup) -> Option<Session> {
     // Ubuntu's global zshrc otherwise stops to ask a question where its
     // completion directories belong to somebody else, as on a CI runner.
     write(".zshenv", "skip_global_compinit=1\n".into());
+    if !config.is_empty() {
+        write(".config/inshellisense-rs/rc.toml", config.into());
+    }
     if !history.is_empty() {
         write(history_file, history.into());
     }
@@ -547,4 +553,318 @@ fn hung_up_terminal_does_not_keep_the_session_busy() {
     std::thread::sleep(Duration::from_secs(2));
     let used = busy() - before;
     assert!(used < 20, "{used} hundredths of a second in two seconds");
+}
+
+/// What stands for `is` on the PATH.
+enum Program {
+    Ours,
+    /// Runs, but knows neither `start` nor what it is asked, as Microsoft's.
+    Foreign,
+    /// Ours, in a home where it cannot start.
+    Failing,
+    /// Ours, but the shell it starts ends before its first prompt.
+    NoPrompt,
+}
+
+/// An ordinary interactive shell, set up by `is init`.
+fn outer_shell(shell: &str, program: Program, args: &[&str], rc: &str) -> Option<Session> {
+    let shell_path = match find_on_path(shell) {
+        Some(path) => path,
+        None => {
+            eprintln!("skipped: no {shell} on this machine");
+            return None;
+        }
+    };
+    let home = std::env::temp_dir().join(format!(
+        "is-outer-{shell}-{}-{}",
+        std::process::id(),
+        NEXT_HOME.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let is = env!("CARGO_BIN_EXE_is");
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(is)
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["reinit"]);
+    let snippet = run(&["init", shell]);
+    let (rc_file, prompt) = match shell {
+        "zsh" => (".zshrc", "PROMPT='$ '\n"),
+        "fish" => (
+            ".config/fish/config.fish",
+            "function fish_prompt; printf '$ '; end\nset -g fish_greeting\n",
+        ),
+        "pwsh" => (
+            ".config/powershell/profile.ps1",
+            "function prompt { '$ ' }\n",
+        ),
+        "nu" => (
+            ".config/nushell/config.nu",
+            "$env.config.show_banner = false\n",
+        ),
+        "xonsh" => (".xonshrc", "$PROMPT = '$ '\n"),
+        _ => (".bashrc", "PS1='$ '\n"),
+    };
+    let rc_file = home.join(rc_file);
+    std::fs::create_dir_all(rc_file.parent().unwrap()).unwrap();
+    let broken = match program {
+        Program::NoPrompt => "[ -n \"$ISTERM\" ] && exit 3\n",
+        _ => "",
+    };
+    std::fs::write(rc_file, format!("{broken}{prompt}{rc}\n{snippet}")).unwrap();
+    std::fs::write(home.join(".zshenv"), "skip_global_compinit=1\n").unwrap();
+    std::fs::write(home.join(".bash_profile"), ". ~/.bashrc\n").unwrap();
+    match program {
+        Program::Ours | Program::NoPrompt => {
+            std::os::unix::fs::symlink(is, bin.join("is")).unwrap()
+        }
+        Program::Foreign => {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin.join("is");
+            std::fs::write(&path, "#!/bin/sh\necho unknown command >&2\nexit 1\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Program::Failing => {
+            std::os::unix::fs::symlink(is, bin.join("is")).unwrap();
+            // It cannot put its own files in place.
+            let script = home.join(".inshellisense/shell/shellIntegration.fish");
+            std::fs::remove_file(&script).unwrap();
+            std::fs::create_dir_all(script.join("in the way")).unwrap();
+        }
+    }
+    let script = format!(
+        "cd {home:?} && exec env -i HOME={home:?} PATH={path:?} SHELL=/bin/sh LANG=C.UTF-8 \
+         TERM=xterm-256color INSH_RS_NO_COREUTILS=1 POWERSHELL_TELEMETRY_OPTOUT=1 \
+         POWERSHELL_UPDATECHECK=Off DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 {shell_path:?} {args}",
+        path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        args = args
+            .iter()
+            .map(|arg| format!("'{}'", arg.replace('\'', r"'\''")))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let sh = find_on_path("sh").unwrap();
+    let pty = UnixPty::spawn(&sh, &[sh.clone(), "-c".into(), script], &[], 24, 100).unwrap();
+    Some(Session {
+        pty,
+        screen: vt100::Parser::new(24, 100, 1000),
+        home,
+        answers: true,
+        cut: Vec::new(),
+        reads: 0,
+    })
+}
+
+/// Prints the session markers in this shell's environment.
+fn markers_command(shell: &str) -> &'static str {
+    match shell {
+        "nu" => "print $\"at=($env.ISTERM? | default no)-($env.ISTERM_LOGIN? | default no)=\"",
+        "pwsh" => {
+            "\"at=$(if($env:ISTERM){$env:ISTERM}else{'no'})-$(if($env:ISTERM_LOGIN){$env:ISTERM_LOGIN}else{'no'})=\""
+        }
+        "fish" => {
+            "echo at=(set -q ISTERM; and echo $ISTERM; or echo no)-(set -q ISTERM_LOGIN; and echo $ISTERM_LOGIN; or echo no)="
+        }
+        "xonsh" => {
+            "print('at=' + ${...}.get('ISTERM', 'no') + '-' + ${...}.get('ISTERM_LOGIN', 'no') + '=')"
+        }
+        _ => "echo at=${ISTERM:-no}-${ISTERM_LOGIN:-no}=",
+    }
+}
+
+impl Session {
+    /// Wait for the session markers to be as `expected`.
+    fn expect_markers(&mut self, shell: &str, expected: &str) {
+        let command = markers_command(shell);
+        self.keys(command);
+        self.settle();
+        self.keys("\r");
+        let expected = format!("at={expected}=");
+        self.wait(&format!("{shell} to say {expected}"), |s| {
+            s.shows(&expected)
+        });
+        self.settle();
+    }
+}
+
+const OUTER_SHELLS: [&str; 6] = ["bash", "zsh", "fish", "pwsh", "nu", "xonsh"];
+
+/// One thread per shell: starting one takes PowerShell and xonsh a while.
+fn in_each_shell(check: impl Fn(&str) + Sync) {
+    std::thread::scope(|scope| {
+        for shell in OUTER_SHELLS {
+            let check = &check;
+            scope.spawn(move || check(shell));
+        }
+    });
+}
+
+/// `pwsh -Login` goes through `/bin/sh -l`, and so through an `/etc/profile`
+/// that need not work in that shell.
+fn login_shells_work(shell: &str) -> bool {
+    let sh = |arg: &str| {
+        let status = std::process::Command::new("/bin/sh")
+            .args([arg, "-c", "exit 0"])
+            .status();
+        status.is_ok_and(|status| status.success())
+    };
+    shell != "pwsh" || sh("-l")
+}
+
+/// What `is init` prints gives a session with completions.
+#[test]
+fn completions_work_after_is_init() {
+    in_each_shell(|shell| {
+        let Some(mut s) = outer_shell(shell, Program::Ours, &[], "") else {
+            return;
+        };
+        s.wait("a prompt", |s| s.cursor().1 >= 2);
+        s.settle();
+        s.keys("git chec");
+        s.wait("a suggestion", |s| s.shows("checkout"));
+        assert!(!s.shows("6973"), "{shell} shows our markers");
+    });
+}
+
+/// #281, #285: one `exit` ends the session and the shell that started it, with
+/// the status given, and a login shell is wrapped as one.
+#[test]
+fn exit_closes_the_terminal_after_a_session() {
+    in_each_shell(|shell| {
+        for login in [false, true] {
+            let args: &[&str] = match (login, shell) {
+                (false, _) => &[],
+                (true, "pwsh") => &["-Login"],
+                (true, _) => &["--login"],
+            };
+            if login && !login_shells_work(shell) {
+                eprintln!("skipped: /bin/sh -l fails on this machine");
+                continue;
+            }
+            let Some(mut s) = outer_shell(shell, Program::Ours, args, "") else {
+                return;
+            };
+            s.wait("a prompt", |s| s.cursor().1 >= 2);
+            s.settle();
+            s.expect_markers(shell, if login { "1-1" } else { "1-no" });
+            s.keys("exit 7\r");
+            let deadline = Instant::now() + Duration::from_secs(40);
+            let status = loop {
+                if let Some(status) = s.pty.try_wait() {
+                    break status;
+                }
+                let screen = s.screen.screen().contents();
+                assert!(
+                    Instant::now() < deadline,
+                    "{shell} is still there:\n{screen}"
+                );
+                s.pump();
+            };
+            assert_eq!(status, 7, "{shell}, login: {login}");
+        }
+    });
+}
+
+/// #281: without a session the shell must stay, or every new terminal closes at
+/// once with no way to repair it.
+#[test]
+fn a_failed_start_leaves_a_usable_shell() {
+    in_each_shell(|shell| {
+        let Some(mut s) = outer_shell(shell, Program::Failing, &[], "") else {
+            return;
+        };
+        s.wait("the message", |s| s.shows("continuing without suggestions"));
+        s.settle();
+        s.expect_markers(shell, "no-no");
+    });
+}
+
+/// The same when the shell inside never gets to a prompt.
+#[test]
+fn a_shell_without_a_prompt_was_no_session() {
+    let Some(mut s) = outer_shell("bash", Program::NoPrompt, &[], "") else {
+        return;
+    };
+    s.wait("the message", |s| {
+        s.shows("exited with status 3") && s.shows("continuing without suggestions")
+    });
+    s.settle();
+    s.expect_markers("bash", "no-no");
+}
+
+#[test]
+fn a_foreign_program_named_is_is_not_run() {
+    in_each_shell(|shell| {
+        let Some(mut s) = outer_shell(shell, Program::Foreign, &[], "") else {
+            return;
+        };
+        s.wait("a prompt", |s| s.cursor().1 >= 2);
+        s.settle();
+        s.expect_markers(shell, "no-no");
+        assert!(!s.shows("unknown command"), "{shell}");
+    });
+}
+
+/// #286: what is wrong with the config is said where it can be read: above the
+/// first prompt, after the screen was cleared, and once.
+#[test]
+fn config_warnings_are_visible_and_leave_completions_alone() {
+    let Some(mut s) = start(Setup {
+        config: "max_suggestions = 300\nuse_aliases = true\n",
+        ..bash()
+    }) else {
+        return;
+    };
+    let text = s.screen.screen().contents();
+    let warnings = text.matches("invalid value for `max_suggestions`").count();
+    assert_eq!(warnings, 1, "{text}");
+    assert!(s.cursor().0 >= 1, "{text}");
+    s.keys("echo ok\r");
+    s.wait("the command's output", |s| s.shows("\nok"));
+}
+
+/// #279: a shell that was asked to run one command runs that command.
+#[test]
+fn a_shell_that_runs_one_command_is_not_wrapped() {
+    in_each_shell(|shell| {
+        let command = markers_command(shell);
+        // PowerShell reads its profile without -i, and has no such option.
+        let args = ["-i", "-c", command];
+        let args = &args[usize::from(shell == "pwsh")..];
+        let Some(mut s) = outer_shell(shell, Program::Ours, args, "") else {
+            return;
+        };
+        s.wait("the command's output", |s| s.shows("at=no-no="));
+    });
+}
+
+/// #290: nu shows a prompt indicator of its own for each vi mode.
+#[test]
+fn completions_work_in_nu_vi_mode() {
+    let rc = "$env.config.edit_mode = 'vi'";
+    if let Some(mut s) = outer_shell("nu", Program::Ours, &[], rc) {
+        s.wait("a prompt", |s| s.cursor().1 >= 2);
+        s.settle();
+        s.keys("git chec");
+        s.wait("a suggestion", |s| s.shows("checkout"));
+    }
+}
+
+/// #284
+#[test]
+fn completions_work_in_powershell_strict_mode() {
+    let rc = "Set-StrictMode -Version Latest";
+    if let Some(mut s) = outer_shell("pwsh", Program::Ours, &[], rc) {
+        s.wait("a prompt", |s| s.cursor().1 >= 2);
+        s.settle();
+        s.keys("git chec");
+        s.wait("a suggestion", |s| s.shows("checkout"));
+    }
 }

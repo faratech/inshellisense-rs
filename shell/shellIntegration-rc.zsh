@@ -20,6 +20,10 @@ __is_prompt_end() {
 __is_escape_value() {
 	builtin emulate -L zsh
 
+	# The result is left in __is_escaped, so callers need no subshell.
+	typeset -g __is_escaped=$1
+	[[ "$1" == *[\\\;$'\n\e\a']* ]] || return 0
+
 	# Process text byte by byte, not by codepoint.
 	builtin local LC_ALL=C str="$1" i byte token out=''
 
@@ -44,17 +48,18 @@ __is_escape_value() {
 		out+="$token"
 	done
 
-	builtin print -r "$out"
+	__is_escaped=$out
 }
 
 __is_update_cwd() {
-	builtin printf '\e]6973;CWD;%s\a' "$(__is_escape_value "${PWD}")"
+	__is_escape_value "$PWD"
+	builtin printf '\e]6973;CWD;%s\a' "$__is_escaped"
 }
 
 __is_precmd() {
 	__is_update_cwd
 	if [[ "${ISTERM_TESTING:-}" == "1" ]]; then
-		PS1="%{$(__is_prompt_start)%}> %{$(__is_prompt_end)%}"
+		PS1=$'%{\e]6973;PS\a%}> %{\e]6973;PE\a%}'
 	fi
 }
 

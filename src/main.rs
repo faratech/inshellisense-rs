@@ -86,6 +86,9 @@ pub fn main() -> Result<()> {
                 return Ok(());
             }
             let start_opts = parse_start_args(&rest, shell, login, verbose, test)?;
+            if start_opts.probe {
+                return pty::check_terminal();
+            }
             let shell = start_opts
                 .shell
                 .unwrap_or_else(inshellisense_rs::shell::detect);
@@ -96,7 +99,16 @@ pub fn main() -> Result<()> {
                 eprintln!("inshellisense-rs: shell = {}", shell.as_str());
                 eprintln!("inshellisense-rs: login = {}", start_opts.login);
             }
-            pty::run_wrapped(shell, start_opts.login, start_opts.ui, start_opts.test)
+            // Returns only when no session came about; one that did ends the
+            // process with its own status. The init files tell the two apart
+            // by this code, and exit after a session (#281).
+            let failed = std::panic::catch_unwind(|| {
+                pty::run_wrapped(shell, start_opts.login, start_opts.ui, start_opts.test)
+            });
+            if let Ok(Err(error)) = failed {
+                eprintln!("Error: {error:?}");
+            }
+            std::process::exit(resources::LAUNCH_FAILED);
         }
         "init" => {
             if has_help_flag(&rest) {
@@ -154,14 +166,14 @@ pub fn main() -> Result<()> {
             commands::doctor::run()
         }
         "complete" => {
-            if has_help_flag(&rest) {
-                print_complete_help();
-                return Ok(());
-            }
             // Default output is JSON (matching upstream). --text
             // switches to plain ghost-tail mode. --json accepted
             // as a no-op for backwards compat.
             let opts = parse_complete_args(&rest)?;
+            if opts.help {
+                print_complete_help();
+                return Ok(());
+            }
             // `is complete "ls " --shell pwsh` — the shell flag may appear
             // after the subcommand, where the root parser never sees it.
             // It used to be appended to the completion line instead.
@@ -179,7 +191,7 @@ pub fn main() -> Result<()> {
                     match rest.get(2).map(|s| s.as_str()) {
                         None => print_specs_help(),
                         Some("list") => print_specs_list_help(),
-                        Some("help") => print_specs_help(),
+                        Some("help" | "-h" | "--help") => print_specs_help(),
                         Some(other) => {
                             eprintln!("is specs: unknown subcommand `{}`", other);
                             std::process::exit(2);
@@ -192,15 +204,8 @@ pub fn main() -> Result<()> {
                         print_specs_list_help();
                         return Ok(());
                     }
-                    reject_unknown_args(
-                        "specs list",
-                        &rest[1..],
-                        &["-h", "--help", "--plain", "--shell", "-s"],
-                        &["--shell", "-s"],
-                    )?;
-                    let plain = rest.iter().any(|a| a == "--plain");
-                    let specs_shell = parse_optional_shell_flag(&rest, "--shell")?;
-                    commands::specs::list(plain, specs_shell)
+                    let (plain, shell) = parse_specs_list_args("specs list", &rest[1..])?;
+                    commands::specs::list(plain, shell)
                 }
                 other => {
                     eprintln!("is specs: unknown subcommand `{}`", other);
@@ -214,8 +219,9 @@ pub fn main() -> Result<()> {
                 return Ok(());
             }
             eprintln!("inshellisense-rs: `list-specs` is deprecated; use `is specs list` instead");
-            reject_unknown_args("list-specs", &rest, &["-h", "--help"], &[])?;
-            commands::specs::list(true, None)
+            // Always was plain; the help it shows is that of `specs list`.
+            let (_, shell) = parse_specs_list_args("list-specs", &rest)?;
+            commands::specs::list(true, shell)
         }
         "uninstall" => {
             if has_help_flag(&rest) {
@@ -294,6 +300,11 @@ struct StartArgs {
     verbose: bool,
     test: bool,
     ui: Option<UiMode>,
+    /// Do not start, only say whether starting makes sense here. For the init
+    /// files, which exit after a session and so must not run anything that
+    /// takes no part in that: Microsoft's `is`, an older version, a binary
+    /// that does not run.
+    probe: bool,
 }
 
 fn parse_start_args(
@@ -309,6 +320,7 @@ fn parse_start_args(
         verbose: root_verbose,
         test: root_test,
         ui: None,
+        probe: false,
     };
     let mut i = 1;
     while i < args.len() {
@@ -316,6 +328,7 @@ fn parse_start_args(
             "-l" | "--login" => out.login = true,
             "-V" | "--verbose" => out.verbose = true,
             "-T" | "--test" => out.test = true,
+            "--probe" => out.probe = true,
             "-s" | "--shell" => {
                 i += 1;
                 let value = args
@@ -393,9 +406,16 @@ fn parse_init_args(args: &[String], root_shell: Option<Shell>) -> Result<InitArg
         }
         i += 1;
     }
-    if positional_shell.is_some() {
-        shell = positional_shell;
+    if let (Some(flag), Some(positional)) = (shell, positional_shell)
+        && flag != positional
+    {
+        anyhow::bail!(
+            "is init: `{}` and `--shell {}` name different shells",
+            positional.as_str(),
+            flag.as_str()
+        );
     }
+    let shell = shell.or(positional_shell);
     Ok(InitArgs { shell, install_rc })
 }
 
@@ -403,24 +423,37 @@ fn parse_init_args(args: &[String], root_shell: Option<Shell>) -> Result<InitArg
 struct CompleteArgs {
     shell: Option<Shell>,
     text_mode: bool,
+    help: bool,
     cwd: String,
     line: String,
 }
 
+/// Options stand before the line. After it, they are ours only when the line
+/// was given as one quoted argument (`is complete "ls " --shell pwsh`);
+/// otherwise what looks like one belongs to the line, as in
+/// `is complete ls -s` (#175).
 fn parse_complete_args(args: &[String]) -> Result<CompleteArgs> {
     let mut shell = None;
     let mut text_mode = false;
+    let mut help = false;
     let mut cwd = ".".to_string();
     let mut line_parts: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
+        let options_allowed = match line_parts.as_slice() {
+            [] => true,
+            [line] => line.is_empty() || line.contains(char::is_whitespace),
+            _ => false,
+        };
         match args[i].as_str() {
             "--" => {
                 line_parts.extend_from_slice(&args[i + 1..]);
                 break;
             }
+            part if !options_allowed => line_parts.push(part.to_string()),
             "--text" => text_mode = true,
             "--json" => {}
+            "-h" | "--help" => help = true,
             "--cwd" | "--shell" | "-s" => {
                 let flag = args[i].clone();
                 i += 1;
@@ -448,12 +481,29 @@ fn parse_complete_args(args: &[String]) -> Result<CompleteArgs> {
         }
         i += 1;
     }
+    if line_parts.is_empty() && !help {
+        // `is complete ""` is a query for the empty line (#177).
+        anyhow::bail!("is complete: missing <LINE>\nRun `is complete --help` for usage.");
+    }
     Ok(CompleteArgs {
         shell,
         text_mode,
+        help,
         cwd,
         line: line_parts.join(" "),
     })
+}
+
+/// `--plain` and `--shell` of `specs list`.
+fn parse_specs_list_args(command: &str, args: &[String]) -> Result<(bool, Option<Shell>)> {
+    reject_unknown_args(
+        command,
+        args,
+        &["-h", "--help", "--plain", "--shell", "-s"],
+        &["--shell", "-s"],
+    )?;
+    let plain = args.iter().any(|a| a == "--plain");
+    Ok((plain, parse_optional_shell_flag(args, "--shell")?))
 }
 
 /// Parse `--shell <v>` / `--shell=<v>`, plus upstream's `-s <v>` / `-s<v>`.
@@ -535,7 +585,7 @@ fn has_help_flag(args: &[String]) -> bool {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--" => break,
-            "--cwd" | "--shell" | "-s" | "--ui" => {
+            "--shell" | "-s" | "--ui" => {
                 args.next();
             }
             "-h" | "--help" => return true,
@@ -642,9 +692,9 @@ fn print_complete_help() {
 Usage: is complete [OPTIONS] <LINE>
 
 Arguments:
-  <LINE>          Command line to complete (quote it if it contains spaces)
+  <LINE>          Command line to complete, best as one quoted argument
 
-Options:
+Options (before <LINE>, or after it when it is quoted and contains a space):
   --text          Print only the ghost-tail text instead of the default JSON
   --json          Accepted as a no-op for backwards compatibility
   --cwd <DIR>     Resolve files/dirs relative to DIR (default: current directory)
@@ -733,7 +783,7 @@ mod tests {
         let options = parse_complete_args(&args).unwrap();
         assert_eq!(options.shell, Some(Shell::Pwsh));
         assert_eq!(options.line, "ls - --shell not-a-shell --help");
-        assert!(!has_help_flag(&args));
+        assert!(!options.help);
         let literal = ["complete", "--", "--shell", "not-a-shell", "-h"]
             .into_iter()
             .map(str::to_string)
@@ -747,16 +797,39 @@ mod tests {
 
     #[test]
     fn help_detection_skips_option_values() {
-        let args = ["complete", "--cwd", "--help", "ls"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        assert!(!has_help_flag(&args));
-        let args = ["complete", "--text", "--help"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        assert!(has_help_flag(&args));
+        let args = |args: &[&str]| -> Vec<String> { args.iter().map(|a| a.to_string()).collect() };
+        assert!(!has_help_flag(&args(&["start", "--ui", "--help"])));
+        assert!(has_help_flag(&args(&["start", "--login", "--help"])));
+        let help = |a: &[&str]| parse_complete_args(&args(a)).unwrap().help;
+        assert!(!help(&["complete", "--cwd", "--help", "ls"]));
+        assert!(help(&["complete", "--text", "--help"]));
+    }
+
+    /// #175: an unquoted line keeps its own options.
+    #[test]
+    fn options_after_an_unquoted_line_belong_to_it() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let args = parse_complete_args(&args).unwrap();
+            (args.line, args.shell, args.text_mode)
+        };
+        for (args, line) in [
+            (&["complete", "ls", "-s"][..], "ls -s"),
+            (&["complete", "ls", "-s", "/tmp"], "ls -s /tmp"),
+            (&["complete", "ls", "-spwsh", "--text"], "ls -spwsh --text"),
+            (&["complete", "git", "--help"], "git --help"),
+        ] {
+            assert_eq!(parse(args), (line.to_string(), None, false));
+        }
+        let pwsh = Some(Shell::Pwsh);
+        assert_eq!(
+            parse(&["complete", "ls ", "--shell", "pwsh", "--text"]),
+            ("ls ".into(), pwsh, true)
+        );
+        assert_eq!(
+            parse(&["complete", "", "-spwsh"]),
+            (String::new(), pwsh, false)
+        );
     }
 
     #[test]

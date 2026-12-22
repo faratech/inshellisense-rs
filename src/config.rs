@@ -6,8 +6,9 @@
 //!   2. `~/.config/inshellisense/rc.toml` (upstream XDG, for compat)
 //!   3. `~/.config/inshellisense-rs/rc.toml` (our own)
 //!
-//! Every file is optional; missing files fall back to defaults. Invalid
-//! TOML produces a readable error via anyhow instead of aborting.
+//! Every file is optional; missing files fall back to defaults. A value that
+//! does not fit is reported and skipped, and costs no other setting. A file
+//! that is not TOML is skipped as a whole.
 //!
 //! Schema (matches upstream exactly):
 //!
@@ -19,7 +20,7 @@
 //! dismiss_suggestions = { key = "escape", shift = false, control = false }
 //!
 //! [specs]
-//! path = ["/extra/spec/dir"]
+//! path = ["/extra/spec/dir"]   # relative paths start at this file; ~/ works
 //!
 //! use_aliases     = false
 //! use_nerd_font   = false
@@ -170,34 +171,29 @@ struct PartialKeyBinding {
     unknown: Unknown,
 }
 
-impl PartialConfig {
-    /// Bindings this file sets that no input can ever match.
-    fn unusable_bindings(&self) -> Vec<String> {
-        let bindings = [
-            ("next_suggestion", &self.bindings.next_suggestion),
-            ("previous_suggestion", &self.bindings.previous_suggestion),
-            ("accept_suggestion", &self.bindings.accept_suggestion),
-            ("dismiss_suggestions", &self.bindings.dismiss_suggestions),
-        ];
-        let mut out = Vec::new();
-        for (name, binding) in bindings {
-            let Some(binding) = binding else { continue };
-            let Some(key) = &binding.key else { continue };
-            let resolved = KeyBinding {
-                key: key.clone(),
-                shift: binding.shift.unwrap_or(false),
-                control: binding.control.unwrap_or(false),
-            };
-            if !resolved.can_match() {
-                out.push(format!(
-                    "bindings.{name} (key `{key}`, shift = {}, control = {}) can never match a key press",
-                    resolved.shift, resolved.control
-                ));
-            }
-        }
-        out
+impl PartialBindings {
+    fn by_name(&self) -> [(&'static str, &Option<PartialKeyBinding>); 4] {
+        [
+            ("next_suggestion", &self.next_suggestion),
+            ("previous_suggestion", &self.previous_suggestion),
+            ("accept_suggestion", &self.accept_suggestion),
+            ("dismiss_suggestions", &self.dismiss_suggestions),
+        ]
     }
+}
 
+impl Bindings {
+    fn by_name(&self) -> [(&'static str, &KeyBinding); 4] {
+        [
+            ("next_suggestion", &self.next_suggestion),
+            ("previous_suggestion", &self.previous_suggestion),
+            ("accept_suggestion", &self.accept_suggestion),
+            ("dismiss_suggestions", &self.dismiss_suggestions),
+        ]
+    }
+}
+
+impl PartialConfig {
     /// Fully-qualified names of every key the schema does not define.
     fn unknown_keys(&self) -> Vec<String> {
         let mut out: Vec<String> = self.unknown.keys().cloned().collect();
@@ -208,13 +204,7 @@ impl PartialConfig {
                 .keys()
                 .map(|k| format!("bindings.{k}")),
         );
-        let bindings = [
-            ("next_suggestion", &self.bindings.next_suggestion),
-            ("previous_suggestion", &self.bindings.previous_suggestion),
-            ("accept_suggestion", &self.bindings.accept_suggestion),
-            ("dismiss_suggestions", &self.bindings.dismiss_suggestions),
-        ];
-        for (name, binding) in bindings {
+        for (name, binding) in self.bindings.by_name() {
             if let Some(binding) = binding {
                 out.extend(
                     binding
@@ -447,15 +437,12 @@ impl BoxBorderStyle {
     }
 }
 
-/// Load config from all known paths. Never fails — invalid files log a
-/// warning to stderr and are skipped so a botched config can't brick
-/// the CLI.
+/// Load config from all known paths. Never fails — what is invalid logs a
+/// warning and is skipped, so a botched config can't brick the CLI.
 pub fn load() -> Config {
-    let mut cfg = Config::default();
-    for path in candidate_paths() {
-        if let Some(loaded) = try_load(&path) {
-            cfg = merge_partial(cfg, loaded);
-        }
+    let (mut cfg, problems) = read_all(&candidate_paths());
+    for problem in problems {
+        crate::notice::warn(format!("is: {problem}"));
     }
     if let Some(home) = paths::home() {
         let fig_build = home.join(".fig").join("autocomplete").join("build");
@@ -469,39 +456,124 @@ pub fn load() -> Config {
     cfg
 }
 
-/// Human-readable problems with the on-disk config files: parse errors,
-/// unreadable files, and keys the schema does not define. `load()` tolerates
+/// Human-readable problems with the on-disk config files. `load()` tolerates
 /// all of these; `is doctor` reports them.
 pub fn diagnose() -> Vec<String> {
+    read_all(&candidate_paths()).1
+}
+
+/// The effective settings of `files`, later ones overriding earlier ones, and
+/// everything that is wrong with them.
+fn read_all(files: &[PathBuf]) -> (Config, Vec<String>) {
+    let mut cfg = Config::default();
     let mut problems = Vec::new();
-    for path in candidate_paths() {
-        let text = match read_config_text(&path) {
+    // Which file last changed each binding.
+    let mut bound: [Option<&Path>; 4] = [None; 4];
+    for file in files {
+        let mut report = |problem: String| {
+            let problem = format!("{}: {problem}", file.display());
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        };
+        let text = match read_config_text(file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                problems.push(format!("{}: cannot read ({e})", path.display()));
+                report(format!("cannot read ({e})"));
                 continue;
             }
         };
-        match toml::from_str::<PartialConfig>(&text) {
-            Ok(parsed) => {
-                problems.extend(
-                    parsed
-                        .unknown_keys()
-                        .into_iter()
-                        .map(|key| format!("{}: unknown key `{key}`", path.display())),
-                );
-                problems.extend(
-                    parsed
-                        .unusable_bindings()
-                        .into_iter()
-                        .map(|problem| format!("{}: {problem}", path.display())),
-                );
+        let table = match text.parse::<toml::Table>() {
+            Ok(table) => table,
+            Err(e) => {
+                report(format!("invalid TOML ({e})"));
+                continue;
             }
-            Err(e) => problems.push(format!("{}: invalid TOML ({e})", path.display())),
+        };
+        let mut settings = Vec::new();
+        split_settings(table, &mut Vec::new(), &mut settings);
+        for (name, setting) in settings {
+            let mut setting = match PartialConfig::deserialize(setting) {
+                Ok(setting) => setting,
+                Err(e) => {
+                    let reason = e.to_string().trim().replace('\n', ", ");
+                    report(format!("invalid value for `{name}`: {reason}"));
+                    continue;
+                }
+            };
+            for key in setting.unknown_keys() {
+                report(format!("unknown key `{key}`"));
+            }
+            for (at, (_, binding)) in setting.bindings.by_name().into_iter().enumerate() {
+                if binding.is_some() {
+                    bound[at] = Some(file);
+                }
+            }
+            if let Some(dirs) = &mut setting.specs.path {
+                dirs.retain(|dir| !dir.trim().is_empty());
+                for dir in dirs {
+                    *dir = spec_dir(dir, file, paths::home());
+                }
+            }
+            cfg = merge_partial(cfg, setting);
         }
     }
-    problems
+    // The binding as it came out, whichever parts of it a file named (#289).
+    for ((name, binding), file) in cfg.bindings.by_name().into_iter().zip(bound) {
+        if let Some(file) = file
+            && !binding.can_match()
+        {
+            problems.push(format!(
+                "{}: bindings.{name} (key `{}`, shift = {}, control = {}) can never match a key press",
+                file.display(),
+                binding.key,
+                binding.shift,
+                binding.control
+            ));
+        }
+    }
+    (cfg, problems)
+}
+
+/// Take a config apart into tables of one setting each, with its name, so that
+/// one bad value costs nothing else (#163).
+fn split_settings(
+    table: toml::Table,
+    parents: &mut Vec<String>,
+    settings: &mut Vec<(String, toml::Table)>,
+) {
+    for (key, value) in table {
+        parents.push(key.clone());
+        match value {
+            toml::Value::Table(inner) if !inner.is_empty() => {
+                split_settings(inner, parents, settings);
+            }
+            value => {
+                let mut setting = value;
+                for key in parents.iter().rev() {
+                    setting = toml::Value::Table([(key.clone(), setting)].into_iter().collect());
+                }
+                if let toml::Value::Table(setting) = setting {
+                    settings.push((parents.join("."), setting));
+                }
+            }
+        }
+        parents.pop();
+    }
+}
+
+/// A `[specs].path` entry of `file`. A relative one starts at the file, not at
+/// whatever directory we are run from (#206).
+fn spec_dir(dir: &str, file: &Path, home: Option<PathBuf>) -> String {
+    let in_home = dir
+        .strip_prefix('~')
+        .filter(|rest| rest.is_empty() || rest.starts_with(std::path::is_separator));
+    let path = match (in_home, home) {
+        (Some(rest), Some(home)) => home.join(rest.trim_start_matches(std::path::is_separator)),
+        _ => file.parent().unwrap_or(Path::new("")).join(dir),
+    };
+    path.display().to_string()
 }
 
 fn candidate_paths() -> Vec<PathBuf> {
@@ -516,48 +588,6 @@ fn read_config_text(path: &Path) -> std::io::Result<String> {
     let bytes = crate::generator::read_bounded_file_result(path, MAX_CONFIG_BYTES)?;
     String::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-}
-
-/// Print a config warning the first time it occurs in this process. The
-/// config is loaded more than once per session — the second time from the
-/// registry thread, after the terminal is in raw mode — and repeating the
-/// warning there scribbled it into the live session (#218).
-fn warn_once(message: String) {
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&message) {
-        eprintln!("{message}");
-        seen.push(message);
-    }
-}
-
-fn try_load(path: &Path) -> Option<PartialConfig> {
-    match read_config_text(path) {
-        Ok(text) => match toml::from_str::<PartialConfig>(&text) {
-            Ok(c) => {
-                for key in c.unknown_keys() {
-                    warn_once(format!(
-                        "is: {}: unknown config key `{}`",
-                        path.display(),
-                        key
-                    ));
-                }
-                for problem in c.unusable_bindings() {
-                    warn_once(format!("is: {}: {problem}", path.display()));
-                }
-                Some(c)
-            }
-            Err(e) => {
-                warn_once(format!("is: {} is invalid TOML: {}", path.display(), e));
-                None
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            warn_once(format!("is: failed to read {}: {}", path.display(), e));
-            None
-        }
-    }
 }
 
 /// Merge a partially specified config into the accumulated effective config.
@@ -661,13 +691,88 @@ mod tests {
         };
         assert!(!ctrl_space.can_match());
 
-        let parsed: PartialConfig = toml::from_str(
+        let (_, problems) = read(&[
             "[bindings.accept_suggestion]\nkey = \"pageup\"\n[bindings.next_suggestion]\nkey = \"Down\"\n",
-        )
-        .unwrap();
-        let problems = parsed.unusable_bindings();
+        ]);
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].starts_with("bindings.accept_suggestion"));
+        assert!(problems[0].contains(": bindings.accept_suggestion"));
+    }
+
+    /// Load `files` as if they were the config files, in this order.
+    fn read(files: &[&str]) -> (Config, Vec<String>) {
+        let dir = crate::test_support::unique_temp_dir("config-files");
+        let write = |(n, text): (usize, &&str)| {
+            let path = dir.join(format!("{n}.toml"));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let paths: Vec<_> = files.iter().enumerate().map(write).collect();
+        let result = read_all(&paths);
+        std::fs::remove_dir_all(dir).unwrap();
+        result
+    }
+
+    /// #163: a value that does not fit costs that setting, not the file.
+    #[test]
+    fn one_invalid_value_leaves_the_others_in_effect() {
+        let (cfg, problems) = read(&[r#"
+max_suggestions = 300
+use_aliases = true
+useNerdFont = true
+use_nerd_font = true
+ui = "bogus"
+[bindings]
+dismiss_suggestions = 5
+[bindings.accept_suggestion]
+key = "right"
+shift = "yes"
+[specs]
+path = ["/x"]
+"#]);
+        assert!(cfg.use_aliases && cfg.use_nerd_font);
+        assert_eq!((cfg.max_suggestions, cfg.ui), (5, UiMode::Hybrid));
+        assert_eq!(cfg.bindings.accept_suggestion.key, "right");
+        assert_eq!(cfg.bindings.dismiss_suggestions.key, "escape");
+        assert_eq!(cfg.specs.path.len(), 1);
+        for name in [
+            "max_suggestions",
+            "ui",
+            "bindings.dismiss_suggestions",
+            "bindings.accept_suggestion.shift",
+        ] {
+            let expected = format!("invalid value for `{name}`");
+            assert!(
+                problems.iter().any(|p| p.contains(&expected)),
+                "{problems:?}"
+            );
+        }
+        assert_eq!(problems.len(), 4, "{problems:?}");
+    }
+
+    /// #289: Ctrl on the default key gives Ctrl+Tab, which no terminal sends.
+    #[test]
+    fn a_binding_is_checked_as_merged() {
+        let ctrl = "[bindings.accept_suggestion]\ncontrol = true\n";
+        let (_, problems) = read(&[ctrl]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("key `tab`, shift = false, control = true"));
+        // A later file can make it usable.
+        let (cfg, problems) = read(&[ctrl, "[bindings.accept_suggestion]\nkey = \"n\"\n"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(cfg.bindings.accept_suggestion.matches(b"\x0e"));
+    }
+
+    /// #206: where a relative spec directory is does not depend on the
+    /// directory we are run from.
+    #[cfg(unix)]
+    #[test]
+    fn spec_directories_are_relative_to_the_config_file() {
+        let home = || Some(PathBuf::from("/home/me"));
+        let resolve = |dir| spec_dir(dir, Path::new("/etc/is/rc.toml"), home());
+        assert_eq!(resolve("specs"), "/etc/is/specs");
+        assert_eq!(resolve("/abs"), "/abs");
+        assert_eq!(resolve("~/specs"), "/home/me/specs");
+        assert_eq!(resolve("~other"), "/etc/is/~other");
     }
 
     #[test]
@@ -684,14 +789,15 @@ mod tests {
         let error = read_config_text(&path).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("read limit"));
-        assert!(try_load(&path).is_none());
+        assert_eq!(read_all(std::slice::from_ref(&path)).1.len(), 1);
         std::fs::write(&path, [0xff]).unwrap();
         assert_eq!(
             read_config_text(&path).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
         std::fs::write(&path, "max_suggestions = 7\n").unwrap();
-        assert_eq!(try_load(&path).unwrap().max_suggestions, Some(7));
+        let (cfg, problems) = read_all(std::slice::from_ref(&path));
+        assert_eq!((cfg.max_suggestions, problems.len()), (7, 0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -705,7 +811,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            tx.send(try_load(&path).is_none()).unwrap();
+            tx.send(read_all(&[path]).1.len() == 1).unwrap();
         });
         assert!(
             rx.recv_timeout(std::time::Duration::from_secs(5))

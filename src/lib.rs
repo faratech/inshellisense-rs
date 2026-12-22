@@ -16,6 +16,7 @@ pub mod doctor;
 pub mod env;
 pub mod generator;
 pub mod history;
+pub mod notice;
 pub mod parity;
 pub mod paths;
 pub mod platform;

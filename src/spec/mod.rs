@@ -184,6 +184,18 @@ pub struct Registry {
     inner: Mutex<Inner>,
 }
 
+/// The spec directories in the order they are loaded, in which a later spec
+/// replaces an earlier one: Fig's build and `[specs].path` as configured, then
+/// `INSH_RS_SPECS_DIR` (#205).
+fn spec_dirs(configured: Vec<String>, extra: Option<String>) -> Vec<String> {
+    let mut dirs = Vec::new();
+    for dir in configured.into_iter().chain(extra) {
+        dirs.retain(|known| *known != dir);
+        dirs.push(dir);
+    }
+    dirs
+}
+
 impl Registry {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -217,8 +229,8 @@ impl Registry {
         }
         r.load_configured_json_dirs();
         r.load_toml_dir();
-        if coreutils {
-            r.load_coreutils();
+        if coreutils && let Some(coreutils) = crate::coreutils::detect() {
+            r.add_coreutils(coreutils);
         }
         r
     }
@@ -226,10 +238,7 @@ impl Registry {
     /// Register an installed coreutils multi-call binary: the `coreutils` spec
     /// itself, plus the names of every utility it provides so they resolve
     /// even when the bundled corpus has no spec for them.
-    fn load_coreutils(&mut self) {
-        let Some(cu) = crate::coreutils::detect() else {
-            return;
-        };
+    pub fn add_coreutils(&mut self, cu: &'static crate::coreutils::Coreutils) {
         let already_present = {
             let inner = self.inner_mut();
             inner.coreutils = Some(cu);
@@ -253,7 +262,7 @@ impl Registry {
         let (index, frame_data) = match read_bundle(bundle) {
             Ok(parts) => parts,
             Err(e) => {
-                eprintln!("is: failed to read the spec bundle: {e}");
+                crate::notice::warn(format!("is: failed to read the spec bundle: {e}"));
                 return;
             }
         };
@@ -283,14 +292,9 @@ impl Registry {
     }
 
     fn load_configured_json_dirs(&mut self) {
-        let mut dirs = std::collections::BTreeSet::<String>::new();
-        if let Ok(extras) = std::env::var("INSH_RS_SPECS_DIR") {
-            dirs.insert(extras);
-        }
-        for dir in crate::config::load().specs.path {
-            dirs.insert(dir);
-        }
-        for dir in dirs {
+        let configured = crate::config::load().specs.path;
+        let extra = std::env::var("INSH_RS_SPECS_DIR").ok();
+        for dir in spec_dirs(configured, extra) {
             self.load_disk_specs(std::path::Path::new(&dir));
         }
     }
@@ -354,7 +358,7 @@ impl Registry {
                     continue;
                 };
                 let Ok(spec) = serde_json::from_str::<Subcommand>(&bytes) else {
-                    eprintln!("is: failed to parse {}", path.display());
+                    crate::notice::warn(format!("is: failed to parse {}", path.display()));
                     continue;
                 };
                 if let Ok(rel) = path.strip_prefix(root) {
@@ -432,7 +436,7 @@ impl Registry {
                         let FrameRef(start, compressed, raw) = *inner.frames.get(frame)?;
                         let bytes = inner.frame_data.get(start..start + compressed)?;
                         let Some(decoded) = decompress_frame(bytes, raw) else {
-                            eprintln!("is: corrupt spec bundle frame {frame}");
+                            crate::notice::warn(format!("is: corrupt spec bundle frame {frame}"));
                             return None;
                         };
                         serde_json::from_slice::<Subcommand>(decoded.get(offset..offset + len)?)
@@ -461,7 +465,7 @@ impl Registry {
                         inner.specs.insert(name.to_string(), Box::new(spec));
                     }
                     Err(e) => {
-                        eprintln!("is: failed to parse spec `{}`: {}", key, e);
+                        crate::notice::warn(format!("is: failed to parse spec `{key}`: {e}"));
                         return None;
                     }
                 }
@@ -584,7 +588,9 @@ impl Registry {
             };
             match toml::from_str::<Subcommand>(&src) {
                 Ok(spec) => self.insert(spec),
-                Err(e) => eprintln!("is: failed to load {}: {}", path.display(), e),
+                Err(e) => {
+                    crate::notice::warn(format!("is: failed to load {}: {e}", path.display()))
+                }
             }
         }
     }
@@ -593,6 +599,20 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #205: the configured order decides, not the alphabet.
+    #[test]
+    fn spec_directories_keep_their_order() {
+        let dirs = |dirs: &[&str]| dirs.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            spec_dirs(dirs(&["/fig", "/b", "/a", "/b"]), Some("/env".into())),
+            dirs(&["/fig", "/a", "/b", "/env"])
+        );
+        assert_eq!(
+            spec_dirs(dirs(&["/b", "/a"]), Some("/b".into())),
+            dirs(&["/a", "/b"])
+        );
+    }
 
     fn lazy_registry(count: usize) -> Registry {
         let mut reg = Registry::default();
