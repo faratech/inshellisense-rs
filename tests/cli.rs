@@ -171,6 +171,53 @@ fn complete_restored_generators_and_argument_metadata() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// #309: with real git, the user's aliases and `git-<name>` programs.
+#[cfg(unix)]
+#[test]
+fn git_offers_aliases_and_external_commands() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_dir("git-commands");
+    let config = "[alias]\n\tzco = commit\n\tzlog = log --graph\n\tzco = checkout\n";
+    std::fs::write(home.join(".gitconfig"), config).unwrap();
+    let tool = home.join("git-zhello");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(home.clone()).chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(paths).unwrap();
+    let offered = |line: &str| {
+        let out = isolated_cmd(&home)
+            .args(["complete", line])
+            .current_dir(&home)
+            .env("PATH", &path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+        let mut offered: Vec<_> = json["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (text(&s["name"]), text(&s["description"])))
+            .collect();
+        offered.sort();
+        offered
+    };
+    let suggestion = |name: &str, description: &str| (name.into(), description.into());
+    assert_eq!(
+        offered("git z"),
+        [
+            suggestion("zco", "Alias for 'checkout'"),
+            suggestion("zhello", "Run git-zhello"),
+            suggestion("zlog", "Alias for 'log --graph'"),
+        ]
+    );
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 /// `npm install` also takes URLs, which can carry credentials, and local
 /// paths. Nothing but a possible package name may reach the registry.
 #[cfg(unix)]

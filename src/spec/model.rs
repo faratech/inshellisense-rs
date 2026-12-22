@@ -245,6 +245,10 @@ pub enum PostProcessKind {
         #[serde(default)]
         keep_remote: bool,
     },
+    /// `git config --get-regexp ^alias.`: `alias.<name> <command>` per line.
+    GitAliases {},
+    /// `git --list-cmds=others`: `lfs` for a `git-lfs` program.
+    GitExternalCommands {},
     /// `rustup toolchain list`: each line is `<name> (active, default)` /
     /// `<name> (installed)`; the trailing status annotation is not a toolchain
     /// name. Strip it and also emit the deduplicated short names

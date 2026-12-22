@@ -19,8 +19,8 @@
 //!     an opaque JS closure the extractor can't evaluate.
 
 use crate::spec::model::{
-    Arg, FilterStrategy, Generator, Opt, PostProcess, PostProcessKind, ScriptInput, Subcommand,
-    Suggestion, SuggestionType, Template,
+    Arg, CacheSpec, CacheStrategy, FilterStrategy, Generator, Opt, PostProcess, PostProcessKind,
+    ScriptInput, Subcommand, Suggestion, SuggestionType, Template,
 };
 
 pub fn all() -> Vec<Subcommand> {
@@ -689,8 +689,51 @@ fn patch_cd(spec: &mut Subcommand) {
     }
 }
 
-/// git: `-` and `--` come after the branches.
+/// git: `-` and `--` come after the branches, and the user's own commands are
+/// offered next to git's: aliases, and `git-<name>` programs (#309).
 fn patch_git(spec: &mut Subcommand) {
+    if spec.args.is_empty() {
+        let generator = |argv: &[&str], inner, by_dir| Generator::Script {
+            input: ScriptInput::Argv {
+                argv: argv.iter().map(|arg| arg.to_string()).collect(),
+            },
+            split_on: Some("\n".into()),
+            post_process: PostProcess::Pattern { inner },
+            timeout_ms: 5000,
+            cache: Some(CacheSpec {
+                strategy: CacheStrategy::StaleWhileRevalidate,
+                ttl_secs: 60,
+                by_dir,
+                ..Default::default()
+            }),
+            query_term: None,
+        };
+        spec.args.push(Arg {
+            name: Some("alias".into()),
+            description: Some("Custom user defined git alias".into()),
+            is_optional: true,
+            generators: vec![
+                // A repository can have aliases of its own.
+                generator(
+                    &[
+                        "git",
+                        "--no-optional-locks",
+                        "config",
+                        "--get-regexp",
+                        "^alias\\.",
+                    ],
+                    PostProcessKind::GitAliases {},
+                    true,
+                ),
+                generator(
+                    &["git", "--list-cmds=others,nohelpers"],
+                    PostProcessKind::GitExternalCommands {},
+                    false,
+                ),
+            ],
+            ..Default::default()
+        });
+    }
     for checkout in spec
         .subcommands
         .iter_mut()

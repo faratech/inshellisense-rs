@@ -2369,6 +2369,35 @@ fn apply_pattern(raw: Vec<String>, kind: &PostProcessKind) -> Vec<Suggestion> {
                 })
             })
             .collect(),
+        PostProcessKind::GitAliases {} => {
+            // Git uses the last definition of a name, and lists it last.
+            let mut aliases: Vec<Suggestion> = Vec::new();
+            for line in &raw {
+                // Further lines of an alias with newlines have no prefix.
+                let Some(alias) = line.strip_prefix("alias.") else {
+                    continue;
+                };
+                let (name, command) = alias.split_once(' ').unwrap_or((alias, ""));
+                aliases.retain(|known| known.name != name);
+                aliases.push(Suggestion {
+                    name: name.into(),
+                    description: Some(format!("Alias for '{command}'")),
+                    suggestion_type: SuggestionType::Shortcut,
+                    ..Default::default()
+                });
+            }
+            aliases
+        }
+        PostProcessKind::GitExternalCommands {} => raw
+            .into_iter()
+            .filter(|name| !name.is_empty())
+            .map(|name| Suggestion {
+                description: Some(format!("Run git-{name}")),
+                name,
+                suggestion_type: SuggestionType::Subcommand,
+                ..Default::default()
+            })
+            .collect(),
         PostProcessKind::TableColumn { index, sep } => raw
             .into_iter()
             .filter_map(|line| {
