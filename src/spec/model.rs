@@ -103,7 +103,9 @@ pub struct Arg {
     pub is_script: bool,
     pub debounce: bool,
     #[serde(alias = "optionsCanBreakVariadicArg")]
-    pub options_can_break_variadic_arg: bool,
+    /// Whether an option ends a variadic argument that has begun. Unset means
+    /// yes; only an explicit `false` changes anything.
+    pub options_can_break_variadic_arg: Option<bool>,
 
     #[serde(alias = "filterStrategy")]
     pub filter_strategy: FilterStrategy,

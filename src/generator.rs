@@ -213,7 +213,12 @@ pub fn suggestions_for_arg(
     history: Option<&[String]>,
     help_subcommands: &[Subcommand],
 ) -> Vec<Suggestion> {
-    let mut out: Vec<Suggestion> = arg.suggestions.clone();
+    let mut out: Vec<Suggestion> = arg
+        .suggestions
+        .iter()
+        .filter(|s| !s.hidden)
+        .cloned()
+        .collect();
 
     // Templates listed in the `templates` field do NOT add a `..` entry
     // (upstream `ls `/`vim ` omit it); the generator form does (see below).

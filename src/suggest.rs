@@ -179,13 +179,20 @@ impl Engine {
             return Vec::new();
         }
 
+        // `git log > <TAB>`: a file, whatever the command takes (#182).
+        if let Some(target) = original_tokens.last().filter(|t| t.is_redirect_target) {
+            return self.redirect_targets(cwd, &target.token);
+        }
+
+        // `LANG=C git ch`: assignments come before the command word (#152).
+        let flavor = flavor_of(self.shell);
+        let first_word = spec::parser::leading_assignments(&original_tokens, flavor);
         // First-word completion — when the user has typed exactly one
         // token with no trailing space, they are *still typing the
         // command name*. Include both spec names and alias names,
         // with aliases at priority 100 (upstream: runtime.ts:412-426).
-        let original_trailing_space = line.ends_with(char::is_whitespace);
-        if original_tokens.len() == 1 && !original_trailing_space {
-            let cmd = &original_tokens[0].token;
+        if original_tokens.len() == first_word + 1 && !original_tokens[first_word].complete {
+            let cmd = &original_tokens[first_word].token;
             let results = self.top_level_name_matches(cmd);
             // Add matching aliases (priority 100, type Shortcut), sorted alphabetically.
             let mut alias_results = Vec::new();
@@ -211,17 +218,16 @@ impl Engine {
         // Expand aliases before resolving — if the first word in the active
         // command segment is an alias, suggestions should reflect the expanded
         // command (upstream: runtime.ts:110).
-        let expanded =
-            crate::alias::expand_active_segment_for(line, &self.aliases, flavor_of(self.shell));
+        let expanded = crate::alias::expand_active_segment_for(line, &self.aliases, flavor);
         let tokens = if expanded == line {
             original_tokens
         } else {
-            spec::parse_command_for(&expanded, flavor_of(self.shell))
+            spec::parse_command_for(&expanded, flavor)
         };
-        if tokens.is_empty() {
+        let tokens = &tokens[spec::parser::leading_assignments(&tokens, flavor)..];
+        let Some(cmd) = tokens.first().map(|t| &t.token) else {
             return Vec::new();
-        }
-        let cmd = &tokens[0].token;
+        };
 
         // PowerShell and cmd resolve names case-insensitively.
         let case_insensitive = match self.shell {
@@ -244,8 +250,7 @@ impl Engine {
         }) else {
             return Vec::new();
         };
-        let result =
-            resolver::resolve_with_options(&self.registry, root, &tokens, case_insensitive);
+        let result = resolver::resolve_with_options(&self.registry, root, tokens, case_insensitive);
         if let Some(partial) = result.active_partial {
             *active_token = Some(partial.clone());
         }
@@ -262,10 +267,13 @@ impl Engine {
         // arg (`git commit -m <TAB>`), the next word is that argument's
         // value — never a subcommand or another option (#95). The resolver
         // already reports this as `from_option`; it was never read here.
-        let trailing_space = line.ends_with(char::is_whitespace);
+        // Ask the tokenizer, not the line: a space inside quotes ends no word.
+        let trailing_space = tokens.last().is_none_or(|t| t.complete);
         let completing_option = !trailing_space
             && (partial.starts_with('-') || partial_matches_option(&result, &partial));
-        let completing_name = !trailing_space && !completing_option;
+        // Some options have no dash (`hardhat config`), so a word can be the
+        // start of an option and of a subcommand (#245).
+        let completing_name = !trailing_space && !partial.starts_with('-');
         if result.from_option || !completing_option || result.end_of_options {
             *argument_description = result
                 .active_arg
@@ -303,6 +311,20 @@ impl Engine {
         }
 
         if !result.from_option && (trailing_space || completing_option) {
+            // `exclusiveOn` is mostly declared on one of the two options only,
+            // but it holds both ways (#187).
+            let ruled_out: Vec<&String> = result
+                .persistent_options
+                .iter()
+                .filter(|opt| {
+                    !opt.exclusive_on.is_empty()
+                        && opt
+                            .names
+                            .iter()
+                            .any(|n| count_accepted(&result.accepted_option_tokens, n) > 0)
+                })
+                .flat_map(|opt| &opt.exclusive_on)
+                .collect();
             for opt in &result.persistent_options {
                 if opt.hidden {
                     continue;
@@ -333,7 +355,11 @@ impl Engine {
                 let excluded = opt
                     .exclusive_on
                     .iter()
-                    .any(|e| option_satisfied(&result, &result.accepted_option_tokens, e));
+                    .any(|e| option_satisfied(&result, &result.accepted_option_tokens, e))
+                    || opt
+                        .names
+                        .iter()
+                        .any(|n| ruled_out.iter().any(|e| name_eq(e, n)));
                 if excluded {
                     continue;
                 }
@@ -371,8 +397,11 @@ impl Engine {
             }
         }
 
-        // Arg-driven suggestions.
-        if let Some(arg) = result.active_arg {
+        // Arg-driven suggestions, unless a subcommand has to come first (#189).
+        let needs_subcommand = !result.from_option
+            && result.subcommand.requires_subcommand
+            && !result.subcommand.subcommands.is_empty();
+        if let Some(arg) = result.active_arg.filter(|_| !needs_subcommand) {
             // Script output depends on the cwd and the words before this
             // token, not on the partial itself: keystrokes within one token
             // share a context, so a generator runs once per token (#229).
@@ -411,64 +440,34 @@ impl Engine {
             // resolver can only substitute a *complete* command name, so a
             // partial one offered nothing at all. Surface matching command
             // names from the registry.
-            if arg.is_command && !partial.is_empty() {
+            if arg.is_command {
+                // With nothing typed yet the wrapper's own options come first.
+                let priority = if partial.is_empty() { 40 } else { 50 };
                 for name in self.registry.names_shared().iter() {
-                    if !name.starts_with(&partial) || name.contains('/') {
+                    if !name.starts_with(&partial) || name.contains('/') || name.starts_with('-') {
                         continue;
                     }
                     candidates.push(Suggestion {
                         name: name.clone(),
                         suggestion_type: SuggestionType::Subcommand,
-                        priority: Some(50),
+                        priority: Some(priority),
                         ..Default::default()
                     });
                 }
             }
         }
 
-        // Filter by partial, using each candidate's effective filter strategy.
-        let strategy = active_filter_strategy(&result);
-        let (_, path_query) = generator::split_path_prefix(&partial);
-        let path_query = path_query.to_lowercase();
-        candidates.retain(|c| {
-            if c.name.is_empty() {
-                return false;
-            }
-            // File/folder suggestions match by case-insensitive SUBSTRING on
-            // the basename — same as the generator and upstream (`ls fil` →
-            // `afile.txt`, `ls -` → `specs-data`). This also correctly drops a
-            // path entry like `..` when the user is typing an option (`--ve`),
-            // and tolerates a dir prefix (`sub/fi` → `sub/file`).
-            if matches!(
-                c.suggestion_type,
-                SuggestionType::Folder | SuggestionType::File
-            ) {
-                let (_, base) = generator::split_path_prefix(&c.name);
-                return base.to_lowercase().contains(&path_query);
-            }
-            matches(
-                strategy,
-                c.match_name.as_deref().unwrap_or(&c.name),
-                &partial,
-            )
-        });
+        filter_and_rank(candidates, active_filter_strategy(&result), &partial)
+    }
 
-        // Stable sort by EXACT-case prefix matches first, then priority DESC.
-        // Both `-L` and `-l` still appear (case-insensitive filter, like
-        // upstream), but typing `-l` ranks `-l` above even a higher-priority
-        // `-L` so the exact case the user typed is the active/ghost selection
-        // (GH issue #2). Preserves Fig spec declaration order for items with
-        // equal priority (matching upstream suggestion.ts:372/427).
-        candidates.sort_by(|a, b| {
-            let pa = a.priority.unwrap_or(50);
-            let pb = b.priority.unwrap_or(50);
-            let ea = a.name.starts_with(&partial);
-            let eb = b.name.starts_with(&partial);
-            eb.cmp(&ea).then_with(|| pb.cmp(&pa))
-        });
-
-        rank_matching_paths(&mut candidates, &partial, &path_query);
-        dedup_by_name(candidates)
+    /// Files and directories for the word after a redirection operator.
+    fn redirect_targets(&self, cwd: &str, partial: &str) -> Vec<Suggestion> {
+        let arg = Arg {
+            templates: vec![crate::spec::model::Template::Filepaths],
+            ..Default::default()
+        };
+        let candidates = generator::suggestions_for_arg(&arg, cwd, partial, &[], None, &[]);
+        filter_and_rank(candidates, FilterStrategy::Default, partial)
     }
 
     /// Top-level command-name completion — returns every registered
@@ -513,6 +512,64 @@ impl Engine {
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
+}
+
+/// Keep the candidates that match `partial`, best first.
+fn filter_and_rank(
+    mut candidates: Vec<Suggestion>,
+    strategy: FilterStrategy,
+    partial: &str,
+) -> Vec<Suggestion> {
+    let (_, path_query) = generator::split_path_prefix(partial);
+    let path_query = path_query.to_lowercase();
+    candidates.retain_mut(|c| {
+        if c.name.is_empty() {
+            return false;
+        }
+        // File/folder suggestions match by case-insensitive SUBSTRING on
+        // the basename — same as the generator and upstream (`ls fil` →
+        // `afile.txt`, `ls -` → `specs-data`). This also correctly drops a
+        // path entry like `..` when the user is typing an option (`--ve`),
+        // and tolerates a dir prefix (`sub/fi` → `sub/file`).
+        if matches!(
+            c.suggestion_type,
+            SuggestionType::Folder | SuggestionType::File
+        ) {
+            let (_, base) = generator::split_path_prefix(&c.name);
+            return base.to_lowercase().contains(&path_query);
+        }
+        if matches(
+            strategy,
+            c.match_name.as_deref().unwrap_or(&c.name),
+            partial,
+        ) {
+            return true;
+        }
+        // Another name of the same suggestion, as for subcommands and options
+        // (#191).
+        let Some(name) = c.all_names.iter().find(|n| matches(strategy, n, partial)) else {
+            return false;
+        };
+        c.name = name.clone();
+        true
+    });
+
+    // Stable sort by EXACT-case prefix matches first, then priority DESC.
+    // Both `-L` and `-l` still appear (case-insensitive filter, like
+    // upstream), but typing `-l` ranks `-l` above even a higher-priority
+    // `-L` so the exact case the user typed is the active/ghost selection
+    // (GH issue #2). Preserves Fig spec declaration order for items with
+    // equal priority (matching upstream suggestion.ts:372/427).
+    candidates.sort_by(|a, b| {
+        let pa = a.priority.unwrap_or(50);
+        let pb = b.priority.unwrap_or(50);
+        let ea = a.name.starts_with(partial);
+        let eb = b.name.starts_with(partial);
+        eb.cmp(&ea).then_with(|| pb.cmp(&pa))
+    });
+
+    rank_matching_paths(&mut candidates, partial, &path_query);
+    dedup_by_name(candidates)
 }
 
 /// Reorder path slots within each group of the stable sort above.
@@ -825,12 +882,9 @@ pub(crate) fn ci_tail(name: &str, partial: &str) -> Option<String> {
 /// what the resolver matched: `git commit -m "hello wor` yields `hello wor`
 /// (not the whitespace-split `wor` that garbled ghost text, #67).
 fn current_partial(line: &str, shell: Option<Shell>) -> Option<String> {
-    if line.ends_with(char::is_whitespace) {
-        return Some(String::new());
-    }
     match spec::parse_command_for(line, flavor_of(shell)).last() {
         Some(t) if !t.complete => Some(t.token.clone()),
-        _ => None,
+        _ => line.ends_with(char::is_whitespace).then(String::new),
     }
 }
 
@@ -1087,5 +1141,193 @@ mod cap_tests {
             kept[MAX_SUGGESTIONS - 1].name,
             format!("entry-{:05}", MAX_SUGGESTIONS - 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    fn engine(specs: &[&str]) -> Engine {
+        let mut registry = Registry::default();
+        for spec in specs {
+            registry.insert(serde_json::from_str(spec).unwrap());
+        }
+        Engine::new(registry, Vec::new())
+    }
+
+    fn names(engine: &Engine, line: &str) -> Vec<String> {
+        let cwd = env!("CARGO_MANIFEST_DIR");
+        let found = engine.suggest_blob(line, cwd);
+        found.into_iter().map(|s| s.name).collect()
+    }
+
+    /// The bundled specs, without anything the host has installed.
+    fn bundled(shell: Shell) -> Engine {
+        let mut engine = Engine::new(Registry::new_with_options(false), Vec::new());
+        engine.set_shell(shell);
+        engine
+    }
+
+    /// Lines from the issues, each with a name that has to be offered and one
+    /// that must not be.
+    #[test]
+    fn reported_lines_complete() {
+        let engine = bundled(Shell::Bash);
+        for (issue, line, offered, absent) in [
+            (152, "FOO=bar git ch", "checkout", ""),
+            (152, r#"FOO="a b" git ch"#, "checkout", ""),
+            (152, "FOO=bar gi", "git", ""),
+            (154, "dd if=READ", "README.md", "if"),
+            (154, "dd bs=1 if=READ", "README.md", ""),
+            (154, "dd if=x o", "of", "if"),
+            (155, "speedtest --", "--no-download", ""),
+            (157, "time ", "git", "-"),
+            (157, "sudo ", "git", ""),
+            (180, "echo hi & git ch", "checkout", ""),
+            (181, "echo $(git ch", "checkout", ""),
+            (181, "diff <(git ch", "checkout", "CHANGELOG.md"),
+            (182, "ls >READ", "README.md", ""),
+            (182, "ls 2>READ", "README.md", ""),
+            (182, "git log > ", "README.md", "--follow"),
+            (182, "git log >out --onel", "--oneline", ""),
+            (183, "sudo -- git ch", "checkout", ""),
+            (183, "command -- git ch", "checkout", ""),
+            (185, "env git ch", "checkout", "chmod"),
+            (185, "env A=1 B=2 git ch", "checkout", ""),
+            (185, "env gi", "git", ""),
+            (239, "test -", "", "--no-build"),
+            (241, "git diff --stat -- READ", "README.md", ""),
+            (241, "git diff --stat --ca", "--cached", ""),
+            (242, "git diff HEAD --word-diff --st", "--stat", "HEAD"),
+            (243, "git diff -- ", "README.md", "HEAD"),
+            (244, r#"git -C $PWD/"my dir" ch"#, "checkout", ""),
+            (245, "hardhat co", "compile", ""),
+            (245, "hardhat co", "console", ""),
+        ] {
+            let got = names(&engine, line);
+            assert!(
+                offered.is_empty() || got.iter().any(|n| n == offered),
+                "#{issue} `{line}` should offer {offered}: {:?}",
+                &got[..got.len().min(12)]
+            );
+            assert!(
+                absent.is_empty() || !got.iter().any(|n| n == absent),
+                "#{issue} `{line}` should not offer {absent}"
+            );
+        }
+    }
+
+    /// #240: PowerShell passes `-P` on as typed, and `-p` is another option.
+    #[test]
+    fn exact_case_wins_in_powershell() {
+        let spec = r#"{"names":["run"],
+            "options":[{"names":["-p"],"args":[{"name":"port"}]},{"names":["-P"]}],
+            "args":[{"suggestions":[{"name":"image"}]}]}"#;
+        let mut engine = engine(&[spec]);
+        engine.set_shell(Shell::Pwsh);
+        assert_eq!(names(&engine, "run -P im"), ["image"]);
+        assert!(names(&engine, "run -p im").is_empty());
+        assert_eq!(names(&engine, "RUN -P im"), ["image"]);
+    }
+
+    /// #153: the value after a separator other than `=`.
+    #[test]
+    fn attached_value_completes_while_it_is_typed() {
+        let engine = engine(&[r#"{"names":["sep"],"options":[{"names":["-D"],
+            "requires_separator":":",
+            "args":[{"suggestions":[{"name":"alpha"},{"name":"beta"}]}]}]}"#]);
+        assert_eq!(names(&engine, "sep -D:"), ["alpha", "beta"]);
+        let (found, token) = engine.suggest_blob_with_token("sep -D:al", "");
+        assert_eq!(found[0].name, "alpha");
+        let token = token.unwrap();
+        assert_eq!((token.token.as_str(), token.token_length), ("al", 2));
+    }
+
+    /// #247: `--opt= value` is an empty value and a separate word.
+    #[test]
+    fn empty_attached_value_is_a_value() {
+        let engine = engine(&[r#"{"names":["emp"],
+            "options":[{"names":["--opt"],"args":[{"suggestions":[{"name":"value"}]}]}],
+            "args":[{"suggestions":[{"name":"operand"}]}]}"#]);
+        assert_eq!(names(&engine, "emp --opt="), ["value"]);
+        assert_eq!(names(&engine, "emp --opt "), ["value"]);
+        assert_eq!(names(&engine, "emp --opt= o"), ["operand"]);
+    }
+
+    /// #155: a spec written inline, also behind another stub.
+    #[test]
+    fn inline_specs_resolve() {
+        let engine = engine(&[
+            r#"{"names":["inl"],"subcommands":[{"names":["child"],"load_spec":
+                {"kind":"inline","spec":{"names":["x"],"options":[{"names":["--flag"]}]}}}]}"#,
+            r#"{"names":["stub"],"load_spec":{"kind":"spec_path","name":"inl"}}"#,
+            r#"{"names":["loop"],"load_spec":{"kind":"spec_path","name":"loop"}}"#,
+        ]);
+        assert_eq!(names(&engine, "inl child "), ["--flag"]);
+        assert_eq!(names(&engine, "stub child "), ["--flag"]);
+        assert!(names(&engine, "loop ").is_empty());
+    }
+
+    /// #186: a subcommand's own option hides the persistent one it redefines.
+    #[test]
+    fn a_redefined_option_is_the_subcommands() {
+        let engine = engine(&[r#"{"names":["par"],
+            "options":[{"names":["--mode"],"is_persistent":true,"description":"parent",
+                "args":[{"suggestions":[{"name":"p"}]}]},
+                {"names":["--keep"],"is_persistent":true}],
+            "subcommands":[{"names":["child"],"options":[{"names":["--mode"],
+                "description":"child","args":[{"suggestions":[{"name":"c"}]}]}]}]}"#]);
+        assert_eq!(names(&engine, "par child --mode "), ["c"]);
+        let found = engine.suggest_blob("par child --", "");
+        let modes: Vec<_> = found.iter().filter(|s| s.name == "--mode").collect();
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].description.as_deref(), Some("child"));
+        assert!(found.iter().any(|s| s.name == "--keep"));
+    }
+
+    /// #187: declared on `--beta` only, but neither goes with the other.
+    #[test]
+    fn exclusive_options_exclude_each_other() {
+        let engine = engine(&[r#"{"names":["exc"],"options":[{"names":["-a","--alpha"]},
+            {"names":["-b","--beta"],"exclusive_on":["--alpha"]},{"names":["--other"]}]}"#]);
+        assert_eq!(names(&engine, "exc -a --"), ["--other"]);
+        assert_eq!(names(&engine, "exc -b --"), ["--other"]);
+    }
+
+    /// #188, #189, #191: `hidden`, `requires_subcommand` and `all_names`.
+    #[test]
+    fn suggestion_metadata_is_honored() {
+        let engine = engine(&[
+            r#"{"names":["hid"],"args":[{"suggestions":[
+                {"name":"secret","hidden":true},{"name":"shown"},
+                {"name":"longval","all_names":["lv"]}]}]}"#,
+            r#"{"names":["req"],"requires_subcommand":true,
+                "options":[{"names":["-o"],"args":[{"suggestions":[{"name":"value"}]}]}],
+                "subcommands":[{"names":["doit"]}],
+                "args":[{"suggestions":[{"name":"operand"}]}]}"#,
+        ]);
+        assert_eq!(names(&engine, "hid "), ["shown", "longval"]);
+        assert_eq!(names(&engine, "hid lv"), ["lv"]);
+        assert_eq!(names(&engine, "req "), ["doit", "-o"]);
+        assert!(names(&engine, "req op").is_empty());
+        assert_eq!(names(&engine, "req -o "), ["value"]);
+    }
+
+    /// #190: only an explicit `false` keeps options out of a variadic argument.
+    #[test]
+    fn options_break_variadic_arguments_unless_told_not_to() {
+        let spec = |extra: &str| {
+            format!(
+                r#"{{"names":["var"],"options":[{{"names":["--flag"]}}],"args":[
+                {{"is_variadic":true,"suggestions":[{{"name":"--fileval"}}]{extra}}}]}}"#
+            )
+        };
+        let unset = engine(&[&spec("")]);
+        assert!(names(&unset, "var aa --f").contains(&"--flag".to_string()));
+        let unbroken = engine(&[&spec(r#","options_can_break_variadic_arg":false"#)]);
+        assert_eq!(names(&unbroken, "var aa --f"), ["--fileval"]);
+        assert_eq!(names(&unbroken, "var aa --flag --f"), ["--fileval"]);
+        assert!(names(&unbroken, "var --f").contains(&"--flag".to_string()));
     }
 }
