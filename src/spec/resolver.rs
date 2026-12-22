@@ -79,6 +79,7 @@ pub fn resolve<'a>(root: &'a Subcommand, tokens: &'a [CommandToken]) -> ResolveR
     } else {
         &tokens[1..]
     };
+    let root = substitute(root, None);
     let ctx = Ctx {
         persistent: Vec::new(),
         accepted_options: Vec::new(),
@@ -116,6 +117,7 @@ pub fn resolve_with_options<'a>(
     } else {
         &tokens[1..]
     };
+    let root = substitute(root, Some(registry));
     let ctx = Ctx {
         persistent: Vec::new(),
         accepted_options: Vec::new(),
@@ -158,15 +160,177 @@ fn is_option_token(token: &CommandToken, ctx: &Ctx<'_>) -> bool {
         && (token.is_option || (token.is_raw && !token.is_quoted && token.token.starts_with('-')))
 }
 
-/// If `sub` has a `load_spec: SpecPath`, resolve it against the registry and
-/// return the loaded spec; otherwise return `sub` unchanged.
-fn maybe_substitute<'a>(sub: &'a Subcommand, ctx: &Ctx<'a>) -> &'a Subcommand {
-    if let (Some(LoadSpec::SpecPath { name }), Some(reg)) = (&sub.load_spec, ctx.registry)
-        && let Some(loaded) = reg.get(name)
-    {
-        return loaded;
+/// Follow `sub`'s `load_spec` to the spec it stands for: another spec in the
+/// registry, or one written inline. Returns `sub` itself when there is none or
+/// it cannot be loaded.
+fn substitute<'a>(mut sub: &'a Subcommand, registry: Option<&'a Registry>) -> &'a Subcommand {
+    // A stub may lead to another stub; a few steps end a cycle of them.
+    for _ in 0..8 {
+        sub = match &sub.load_spec {
+            Some(LoadSpec::SpecPath { name }) => match registry.and_then(|reg| reg.get(name)) {
+                Some(loaded) => loaded,
+                None => break,
+            },
+            Some(LoadSpec::Inline { spec }) => spec,
+            _ => break,
+        };
     }
     sub
+}
+
+/// The positional slot the word `next` fills.
+///
+/// `env [name=value ...] [utility]` declares one slot for its assignments, but
+/// takes any number of them, including none: a word without `=` is the utility
+/// (#185).
+fn positional_slot<'a>(args: &'a [Arg], next: Option<&CommandToken>) -> &'a [Arg] {
+    match args {
+        [first, rest @ ..]
+            if takes_assignments(first)
+                && rest.first().is_some_and(|arg| arg.is_command)
+                && !next.is_some_and(|token| token.token.contains('=')) =>
+        {
+            rest
+        }
+        _ => args,
+    }
+}
+
+fn takes_assignments(arg: &Arg) -> bool {
+    arg.is_optional && !arg.is_command && arg.name.as_deref().is_some_and(|n| n.contains('='))
+}
+
+/// Every option that applies at this level. A subcommand's own option comes
+/// before a persistent one of the same name, which it redefines (#186).
+fn options_in_scope<'a>(ctx: &Ctx<'a>, sub: &'a Subcommand) -> Vec<&'a Opt> {
+    sub.options
+        .iter()
+        .chain(ctx.persistent.iter().copied())
+        .collect()
+}
+
+/// An option whose value is attached to its name in one word, and where in the
+/// word the value starts: `-D:name`, or `if=file` for commands like `dd`.
+fn attached_value<'a>(
+    token: &CommandToken,
+    sub: &'a Subcommand,
+    ctx: &Ctx<'a>,
+) -> Option<(&'a Opt, usize)> {
+    if ctx.end_of_options {
+        return None;
+    }
+    if is_option_token(token, ctx) {
+        return find_separated_option(
+            &options_in_scope(ctx, sub),
+            &token.token,
+            ctx.case_insensitive,
+        );
+    }
+    if sub.parser_directives.flags_are_posix_noncompliant && !token.is_quoted {
+        let (name, _) = token.token.split_once('=')?;
+        let opt = find_option(&options_in_scope(ctx, sub), name, ctx.case_insensitive)?;
+        return (!opt.args.is_empty()).then_some((opt, name.len() + 1));
+    }
+    None
+}
+
+/// Resolution ends here: suggest for `active_arg` and for `sub`'s own names.
+fn finish<'a>(
+    ctx: Ctx<'a>,
+    sub: &'a Subcommand,
+    active_arg: Option<&'a Arg>,
+    active_partial: Option<&'a CommandToken>,
+    from_option: bool,
+    args_depleted: bool,
+) -> Transition<'a> {
+    Transition::Finished(ResolveResult {
+        subcommand: surface(&ctx, sub),
+        parent_subcommand: ctx.parent,
+        command_args: ctx.command_args,
+        active_arg,
+        persistent_options: visible_options(&ctx, &sub.options),
+        args_depleted,
+        active_partial,
+        from_option,
+        accepted_option_tokens: ctx.accepted_options,
+        positional_args_consumed: ctx.positional_args_consumed,
+        end_of_options: ctx.end_of_options,
+    })
+}
+
+/// Descend into the subcommand `next` of `sub`.
+fn enter_subcommand<'a>(
+    rest: &'a [CommandToken],
+    sub: &'a Subcommand,
+    next: &'a Subcommand,
+    mut ctx: Ctx<'a>,
+) -> Transition<'a> {
+    for opt in &sub.options {
+        if opt.is_persistent && !ctx.persistent.iter().any(|o| opts_eq(o, opt)) {
+            ctx.persistent.push(opt);
+        }
+    }
+    ctx.parent = Some(sub);
+    let next = substitute(next, ctx.registry);
+    ctx.positional_args = &next.args;
+    ctx.command_args = rest;
+    Transition::Subcommand(rest, next, ctx, false, false)
+}
+
+/// Take the option at the front of `tokens`. Gives `ctx` back if `sub` has no
+/// such option.
+fn take_option<'a>(
+    tokens: &'a [CommandToken],
+    sub: &'a Subcommand,
+    mut ctx: Ctx<'a>,
+) -> Result<Transition<'a>, Ctx<'a>> {
+    let token = &tokens[0];
+    let rest = &tokens[1..];
+    let options = options_in_scope(&ctx, sub);
+
+    // A bare `--` ends option parsing. It takes no positional slot, wherever
+    // in the argument list it stands (#120).
+    if token.token == "--" {
+        ctx.end_of_options = true;
+        // Some specs say what follows it: `git diff -- <path>...` (#243).
+        if let Some(opt) = find_option(&options, "--", false)
+            && !opt.args.is_empty()
+        {
+            ctx.positional_args = &opt.args;
+        }
+        return Ok(Transition::Subcommand(rest, sub, ctx, false, false));
+    }
+
+    if let Some(opt) = find_option(&options, &token.token, ctx.case_insensitive) {
+        ctx.accepted_options.push(token.token.clone());
+        return Ok(Transition::Option(tokens, opt, sub, ctx));
+    }
+
+    // `--opt<sep>value` where `<sep>` is not `=`, the only separator the
+    // tokenizer splits on.
+    if let Some((opt, _)) = attached_value(token, sub, &ctx) {
+        ctx.accepted_options.push(opt.names[0].clone());
+        return Ok(Transition::Subcommand(rest, sub, ctx, false, false));
+    }
+
+    // Clustered short flags: `-abc` means `-a -b -c`. Each letter is
+    // recorded as accepted so `exclusiveOn`/`dependsOn` see them.
+    if let Some((cluster, attached)) = expand_short_cluster(&options, &token.token) {
+        for opt in &cluster {
+            ctx.accepted_options.push(opt.names[0].clone());
+        }
+        // If the final flag takes an argument and none was attached in
+        // this token (`-p2222` attaches it), the next token feeds it.
+        if let Some(last) = cluster.last()
+            && !last.args.is_empty()
+            && !attached
+        {
+            return Ok(Transition::Arg(rest, &last.args, sub, ctx, true, false));
+        }
+        return Ok(Transition::Subcommand(rest, sub, ctx, false, false));
+    }
+
+    Err(ctx)
 }
 
 /// Explicit resolver continuations keep token traversal on a constant stack
@@ -203,125 +367,51 @@ fn resolve_loop(mut next: Transition<'_>) -> ResolveResult<'_> {
 fn step_subcommand<'a>(
     tokens: &'a [CommandToken],
     sub: &'a Subcommand,
-    ctx: Ctx<'a>,
+    mut ctx: Ctx<'a>,
     args_depleted: bool,
     _args_used: bool,
 ) -> Transition<'a> {
     let args_depleted = args_depleted || (!sub.args.is_empty() && ctx.positional_args.is_empty());
+    ctx.positional_args = positional_slot(ctx.positional_args, tokens.first());
+    let active_arg = ctx.positional_args.first();
     // Base case: no tokens left — suggest at this subcommand's level.
-    if tokens.is_empty() {
-        return Transition::Finished(ResolveResult {
-            subcommand: surface(&ctx, sub),
-            parent_subcommand: ctx.parent,
-            command_args: ctx.command_args,
-            active_arg: ctx.positional_args.first(),
-            persistent_options: visible_options(&ctx, &sub.options),
-            args_depleted,
-            active_partial: None,
-            from_option: false,
-            accepted_option_tokens: ctx.accepted_options,
-            positional_args_consumed: ctx.positional_args_consumed,
-            end_of_options: ctx.end_of_options,
-        });
-    }
+    let Some(active) = tokens.first() else {
+        return finish(ctx, sub, active_arg, None, false, args_depleted);
+    };
 
+    let attached = attached_value(active, sub, &ctx);
     // If the first token is incomplete, that's the partial the user is typing.
-    if !tokens[0].complete {
-        return Transition::Finished(ResolveResult {
-            subcommand: surface(&ctx, sub),
-            parent_subcommand: ctx.parent,
-            command_args: ctx.command_args,
-            active_arg: ctx.positional_args.first(),
-            persistent_options: visible_options(&ctx, &sub.options),
-            args_depleted,
-            active_partial: Some(&tokens[0]),
-            from_option: false,
-            accepted_option_tokens: ctx.accepted_options,
-            positional_args_consumed: ctx.positional_args_consumed,
-            end_of_options: ctx.end_of_options,
-        });
+    if !active.complete {
+        // In `-D:al` that is only the value (#153).
+        if let Some((opt, at)) = attached {
+            let value = active.tail_from(at);
+            return finish(ctx, sub, opt.args.first(), Some(value), true, false);
+        }
+        return finish(ctx, sub, active_arg, Some(active), false, args_depleted);
     }
 
-    let active = &tokens[0];
-    let all_opts: Vec<&Opt> = ctx
-        .persistent
-        .iter()
-        .copied()
-        .chain(sub.options.iter())
-        .collect();
-
-    // A bare, completed `--` ends option parsing. The tokenizer marks the
-    // tokens *after* it as raw but leaves `--` itself flagged as an option, so
-    // it fell into the unknown-option branch below and stopped resolution —
-    // `git log -- <TAB>` offered nothing instead of completing file paths.
-    if is_option_token(active, &ctx) && active.token == "--" && active.complete {
-        let mut new_ctx = ctx;
-        new_ctx.end_of_options = true;
-        return Transition::Subcommand(&tokens[1..], sub, new_ctx, args_depleted, false);
-    }
-
-    // Option?
     if is_option_token(active, &ctx) {
-        if let Some(opt) = find_option(&all_opts, &active.token, ctx.case_insensitive) {
-            let mut new_ctx = ctx;
-            new_ctx.accepted_options.push(active.token.clone());
-            return Transition::Option(tokens, opt, sub, new_ctx);
-        }
-        // `--opt<sep>value` where `<sep>` is not `=`. The tokenizer only ever
-        // splits on `=`, so such an option never matched at all and its value
-        // was silently dropped.
-        if let Some((opt, _value)) =
-            find_separated_option(&all_opts, &active.token, ctx.case_insensitive)
-        {
-            let mut new_ctx = ctx;
-            new_ctx.accepted_options.push(opt.names[0].clone());
-            return Transition::Subcommand(&tokens[1..], sub, new_ctx, false, false);
-        }
-
-        // Clustered short flags: `-abc` means `-a -b -c`. Each letter is
-        // recorded as accepted so `exclusiveOn`/`dependsOn` see them.
-        if let Some((cluster, attached_value)) = expand_short_cluster(&all_opts, &active.token) {
-            let mut new_ctx = ctx;
-            for opt in &cluster {
-                new_ctx.accepted_options.push(opt.names[0].clone());
-            }
-            // If the final flag takes an argument and none was attached in
-            // this token (`-p2222` attaches it), the next token feeds it.
-            if let Some(last) = cluster.last()
-                && !last.args.is_empty()
-                && !attached_value
-            {
-                return Transition::Arg(&tokens[1..], &last.args, sub, new_ctx, true, false);
-            }
-            return Transition::Subcommand(&tokens[1..], sub, new_ctx, false, false);
-        }
-
-        // Unknown option — skip it and keep resolving the rest of the line
-        // (#94). Returning here with no partial used to discard a valid
-        // subcommand and the token being typed, dumping the unfiltered
-        // top-level list; the flag simply is not ours to complete.
+        return match take_option(tokens, sub, ctx) {
+            Ok(next) => next,
+            // Unknown option — skip it and keep resolving the rest of the line
+            // (#94). Returning here with no partial used to discard a valid
+            // subcommand and the token being typed, dumping the unfiltered
+            // top-level list; the flag simply is not ours to complete.
+            Err(ctx) => Transition::Subcommand(&tokens[1..], sub, ctx, args_depleted, false),
+        };
+    }
+    // `if=/dev/zero` is an option, not a positional (#154).
+    if let Some((opt, _)) = attached {
+        ctx.accepted_options.push(opt.names[0].clone());
         return Transition::Subcommand(&tokens[1..], sub, ctx, args_depleted, false);
     }
 
     // Past an actual separator, nothing may resolve as a subcommand. A raw
     // tokenizer hint alone is insufficient: `--` may have been option data.
-    if !ctx.end_of_options {
-        // Subcommand?
-        if let Some(next) = find_subcommand(sub, &active.token, ctx.case_insensitive) {
-            let mut new_ctx = ctx;
-            for opt in &sub.options {
-                if opt.is_persistent && !new_ctx.persistent.iter().any(|o| opts_eq(o, opt)) {
-                    new_ctx.persistent.push(opt);
-                }
-            }
-            // LoadSpec::SpecPath substitution: if the matched subcommand is
-            // just a stub pointing to another spec, load it lazily.
-            new_ctx.parent = Some(sub);
-            let resolved = maybe_substitute(next, &new_ctx);
-            new_ctx.positional_args = &resolved.args;
-            new_ctx.command_args = &tokens[1..];
-            return Transition::Subcommand(&tokens[1..], resolved, new_ctx, false, false);
-        }
+    if !ctx.end_of_options
+        && let Some(next) = find_subcommand(sub, &active.token, ctx.case_insensitive)
+    {
+        return enter_subcommand(&tokens[1..], sub, next, ctx);
     }
 
     // Positional arg?
@@ -354,8 +444,14 @@ fn step_option<'a>(
     sub: &'a Subcommand,
     ctx: Ctx<'a>,
 ) -> Transition<'a> {
+    // `--opt= value` gives the option an empty value; `value` is a word of its
+    // own (#247).
+    let empty_value = tokens[0]
+        .unsplit
+        .as_ref()
+        .is_some_and(|word| word.parts() == 1 && word.token().complete);
     // If the option takes args, the next token(s) feed them.
-    if !opt.args.is_empty() {
+    if !opt.args.is_empty() && !empty_value {
         if opt.requires_separator.is_some() && !tokens[0].separated {
             // The value must be attached (`-i=val`). Reaching here with an
             // unattached option means none was given.
@@ -398,21 +494,15 @@ fn step_arg<'a>(
         return Transition::Subcommand(tokens, sub, ctx, !from_option, !from_option);
     }
 
+    let args = if from_option {
+        args
+    } else {
+        positional_slot(args, tokens.first())
+    };
+
     // No tokens left → suggest for the first remaining arg.
     if tokens.is_empty() {
-        return Transition::Finished(ResolveResult {
-            subcommand: surface(&ctx, sub),
-            parent_subcommand: ctx.parent,
-            command_args: ctx.command_args,
-            active_arg: Some(&args[0]),
-            persistent_options: visible_options(&ctx, &sub.options),
-            args_depleted: false,
-            active_partial: None,
-            from_option,
-            accepted_option_tokens: ctx.accepted_options,
-            positional_args_consumed: ctx.positional_args_consumed,
-            end_of_options: ctx.end_of_options,
-        });
+        return finish(ctx, sub, args.first(), None, from_option, false);
     }
 
     // Required option values are whole shell words, even when the parser
@@ -428,108 +518,64 @@ fn step_arg<'a>(
     } else {
         (&tokens[0], 1)
     };
-    // First word incomplete → active partial.
-    if !active.complete {
-        return Transition::Finished(ResolveResult {
-            subcommand: surface(&ctx, sub),
-            parent_subcommand: ctx.parent,
-            command_args: ctx.command_args,
-            active_arg: Some(&args[0]),
-            persistent_options: visible_options(&ctx, &sub.options),
-            args_depleted: false,
-            active_partial: Some(active),
-            from_option,
-            accepted_option_tokens: ctx.accepted_options,
-            positional_args_consumed: ctx.positional_args_consumed,
-            end_of_options: ctx.end_of_options,
-        });
-    }
+    // `echo` prints the `-n` in `echo a -n`: once such an argument has begun,
+    // every word belongs to it (#190).
+    let unbroken = from_variadic && args[0].options_can_break_variadic_arg == Some(false);
 
     // A required option value is data even when it spells a known flag or
-    // `--` (e.g. `grep -e -- file`). Once a variadic arg has received its
-    // required first value, retain the usual option-breaking behavior.
-    // A separator does not consume a positional slot, including when we are
-    // already partway through the command's argument list (#120).
-    if !required_option_value && is_option_token(active, &ctx) && active.token == "--" {
-        let mut new_ctx = ctx;
-        new_ctx.end_of_options = true;
-        return Transition::Arg(&tokens[1..], args, sub, new_ctx, from_option, false);
+    // `--` (e.g. `grep -e -- file`). Otherwise an option is an option wherever
+    // it appears — including after a required positional (`grep foo -l`, #97).
+    // Checking only when every remaining arg was optional swallowed such flags
+    // as positional values, so they never reached `accepted_option_tokens` and
+    // exclusiveOn / dependsOn / repeat limits silently stopped applying.
+    let is_option = !required_option_value && !unbroken && is_option_token(active, &ctx);
+    if is_option && from_option {
+        // The option's own arguments end here; the command goes on (#241).
+        return Transition::Subcommand(tokens, sub, ctx, false, false);
     }
-    // An option token is an option wherever it appears — including after a
-    // required positional (`grep foo -l`, #97). Checking only when every
-    // remaining arg was optional swallowed such flags as positional values,
-    // so they never reached `accepted_option_tokens` and exclusiveOn /
-    // dependsOn / repeat limits silently stopped applying.
-    let all_opts: Vec<&Opt> = ctx
-        .persistent
-        .iter()
-        .copied()
-        .chain(sub.options.iter())
-        .collect();
-    if !required_option_value && is_option_token(active, &ctx) {
-        if let Some(opt) = find_option(&all_opts, &active.token, ctx.case_insensitive) {
-            let mut new_ctx = ctx;
-            new_ctx.accepted_options.push(active.token.clone());
-            return Transition::Option(tokens, opt, sub, new_ctx);
+
+    // First word incomplete → active partial.
+    if !active.complete {
+        if !from_option && let Some((opt, at)) = attached_value(active, sub, &ctx) {
+            let value = active.tail_from(at);
+            return finish(ctx, sub, opt.args.first(), Some(value), true, false);
         }
-        if let Some((opt, _value)) =
-            find_separated_option(&all_opts, &active.token, ctx.case_insensitive)
-        {
-            let mut new_ctx = ctx;
-            new_ctx.accepted_options.push(opt.names[0].clone());
-            return Transition::Subcommand(&tokens[1..], sub, new_ctx, false, false);
+        let mut next = finish(ctx, sub, args.first(), Some(active), from_option, false);
+        if unbroken && let Transition::Finished(result) = &mut next {
+            result.persistent_options.clear();
         }
-        if let Some((cluster, attached_value)) = expand_short_cluster(&all_opts, &active.token) {
-            let mut new_ctx = ctx;
-            for opt in &cluster {
-                new_ctx.accepted_options.push(opt.names[0].clone());
-            }
-            if let Some(last) = cluster.last()
-                && !last.args.is_empty()
-                && !attached_value
-            {
-                return Transition::Arg(&tokens[1..], &last.args, sub, new_ctx, true, false);
-            }
-            return Transition::Subcommand(&tokens[1..], sub, new_ctx, false, false);
-        }
-        if args.iter().all(|a| a.is_optional) {
-            return Transition::Finished(ResolveResult {
-                subcommand: surface(&ctx, sub),
-                parent_subcommand: ctx.parent,
-                command_args: ctx.command_args,
-                active_arg: Some(&args[0]),
-                persistent_options: visible_options(&ctx, &sub.options),
-                args_depleted: false,
-                active_partial: None,
-                from_option,
-                accepted_option_tokens: ctx.accepted_options,
-                positional_args_consumed: ctx.positional_args_consumed,
-                end_of_options: ctx.end_of_options,
-            });
-        }
-        // Unknown dash-token with required args outstanding: fall through
-        // and let it be consumed as a positional value (e.g. a pattern).
+        return next;
     }
+
+    let mut ctx = ctx;
+    if is_option {
+        ctx = match take_option(tokens, sub, ctx) {
+            Ok(next) => return next,
+            // Unknown, and nothing requires a value here: skip it, as at
+            // subcommand level (#242).
+            Err(ctx) if args.iter().all(|a| a.is_optional) => {
+                return Transition::Arg(&tokens[1..], args, sub, ctx, false, from_variadic);
+            }
+            // Otherwise it may be that value (e.g. a pattern).
+            Err(ctx) => ctx,
+        };
+    } else if !from_option && let Some((opt, _)) = attached_value(active, sub, &ctx) {
+        ctx.accepted_options.push(opt.names[0].clone());
+        return Transition::Arg(&tokens[1..], args, sub, ctx, false, from_variadic);
+    }
+
     // If all remaining args are optional, the user may be skipping to a
     // subcommand instead.
     if args.iter().all(|a| a.is_optional)
         && !ctx.end_of_options
         && let Some(next) = find_subcommand(sub, &active.token, ctx.case_insensitive)
     {
-        // Inherit this level's persistent options, exactly as
-        // `run_subcommand` does. Omitting it meant `cmd --optWithOptionalArg
-        // subcmd` dropped every parent `isPersistent` option.
-        let mut new_ctx = ctx;
-        for opt in &sub.options {
-            if opt.is_persistent && !new_ctx.persistent.iter().any(|o| opts_eq(o, opt)) {
-                new_ctx.persistent.push(opt);
-            }
-        }
-        new_ctx.parent = Some(sub);
-        let resolved = maybe_substitute(next, &new_ctx);
-        new_ctx.positional_args = &resolved.args;
-        new_ctx.command_args = &tokens[1..];
-        return Transition::Subcommand(&tokens[1..], resolved, new_ctx, false, false);
+        return enter_subcommand(&tokens[1..], sub, next, ctx);
+    }
+
+    // An assignment leaves `env`'s slot open for the next one.
+    if !from_option && takes_assignments(&args[0]) && args.get(1).is_some_and(|a| a.is_command) {
+        return Transition::Arg(&tokens[consumed..], args, sub, ctx, false, false);
     }
 
     let active_arg = &args[0];
@@ -537,9 +583,9 @@ fn step_arg<'a>(
     // `isCommand` arg: this token names another command (e.g. `sudo ls`,
     // `time ls`, `env ls`, `strace ls`). Load that command's spec from the
     // registry and resolve the remaining tokens against it, in a fresh
-    // context. Mirrors the `load_spec` substitution path above.
+    // context. A `--` in front of it ended the wrapper's options, not the
+    // command's (`sudo -- git ch`, #183).
     if active_arg.is_command
-        && !ctx.end_of_options
         && let Some(reg) = ctx.registry
         && let Some(loaded) = reg.get(&active.token).or_else(|| {
             // PowerShell/cmd command names are case-insensitive (#106).
@@ -550,6 +596,7 @@ fn step_arg<'a>(
             }
         })
     {
+        let loaded = substitute(loaded, ctx.registry);
         let nested = Ctx {
             persistent: Vec::new(),
             accepted_options: Vec::new(),
@@ -588,17 +635,19 @@ fn step_arg<'a>(
     )
 }
 
+/// An exact match wins over one that differs in case: PowerShell passes
+/// `docker run -P` on as typed, and `-p` is a different option (#240).
 fn find_option<'a>(opts: &[&'a Opt], token: &str, case_insensitive: bool) -> Option<&'a Opt> {
+    let exact = opts.iter().copied().find(|o| o.matches(token));
+    if exact.is_some() || !case_insensitive {
+        return exact;
+    }
     opts.iter().copied().find(|o| {
-        if case_insensitive {
-            o.names.iter().any(|n| {
-                n.eq_ignore_ascii_case(token)
-                    || n.strip_suffix('=')
-                        .is_some_and(|bare| bare.eq_ignore_ascii_case(token))
-            })
-        } else {
-            o.matches(token)
-        }
+        o.names.iter().any(|n| {
+            n.eq_ignore_ascii_case(token)
+                || n.strip_suffix('=')
+                    .is_some_and(|bare| bare.eq_ignore_ascii_case(token))
+        })
     })
 }
 
@@ -607,22 +656,22 @@ fn find_subcommand<'a>(
     token: &str,
     case_insensitive: bool,
 ) -> Option<&'a Subcommand> {
-    sub.subcommands.iter().find(|s| {
-        if case_insensitive {
-            s.names.iter().any(|n| n.eq_ignore_ascii_case(token))
-        } else {
-            s.matches(token)
-        }
-    })
+    let exact = sub.subcommands.iter().find(|s| s.matches(token));
+    if exact.is_some() || !case_insensitive {
+        return exact;
+    }
+    sub.subcommands
+        .iter()
+        .find(|s| s.names.iter().any(|n| n.eq_ignore_ascii_case(token)))
 }
 
 /// Match `--opt<sep>value` for an option declaring a non-`=` `requiresSeparator`
-/// (e.g. `-D:name`). Returns the option and the attached value.
+/// (e.g. `-D:name`). Returns the option and where the value starts.
 fn find_separated_option<'a>(
     opts: &[&'a Opt],
     token: &str,
     case_insensitive: bool,
-) -> Option<(&'a Opt, String)> {
+) -> Option<(&'a Opt, usize)> {
     for opt in opts.iter().copied() {
         let Some(sep) = opt.requires_separator.as_deref() else {
             continue;
@@ -644,8 +693,8 @@ fn find_separated_option<'a>(
             } else {
                 token.starts_with(&prefix)
             };
-            if matched && let Some(rest) = token.get(prefix.len()..) {
-                return Some((opt, rest.to_string()));
+            if matched {
+                return Some((opt, prefix.len()));
             }
         }
     }
@@ -684,11 +733,18 @@ fn opts_eq(a: &Opt, b: &Opt) -> bool {
 }
 
 fn merged_options<'a>(persistent: &[&'a Opt], local: &'a [Opt]) -> Vec<&'a Opt> {
-    // A set of name lists, not a scan of everything merged so far: that was
+    // Sets of names, not a scan of everything merged so far: that was
     // quadratic per keystroke on large option lists (webpack: 957) (#233).
-    let mut seen: std::collections::HashSet<&[String]> =
-        persistent.iter().map(|o| o.names.as_slice()).collect();
-    let mut out: Vec<&Opt> = persistent.to_vec();
+    let redefined: std::collections::HashSet<&str> = local
+        .iter()
+        .flat_map(|o| o.names.iter().map(String::as_str))
+        .collect();
+    let mut out: Vec<&Opt> = persistent
+        .iter()
+        .copied()
+        .filter(|o| !o.names.iter().all(|n| redefined.contains(n.as_str())))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
     out.extend(local.iter().filter(|o| seen.insert(o.names.as_slice())));
     out
 }
@@ -706,9 +762,8 @@ fn visible_options<'a>(ctx: &Ctx<'a>, local: &'a [Opt]) -> Vec<&'a Opt> {
 mod tests {
     use super::*;
 
-    /// Persistent options come first; a local option is added unless its
-    /// name list was already merged, and the first of two equal local
-    /// options wins.
+    /// Persistent options come first, except those the subcommand redefines
+    /// (#186); the first of two equal local options wins.
     #[test]
     fn merged_options_keeps_the_first_of_each_name_list() {
         let opt = |names: &[&str], description: &str| Opt {
@@ -729,7 +784,7 @@ mod tests {
             .iter()
             .map(|o| o.description.as_deref().unwrap())
             .collect();
-        assert_eq!(got, ["parent", "first", "other"]);
+        assert_eq!(got, ["child", "first", "other"]);
     }
     use crate::spec::model::*;
 
@@ -765,8 +820,8 @@ mod tests {
         // A real match still extracts its (multi-byte) value intact.
         let hit = find_separated_option(&opts, "-I:héllo", false);
         assert_eq!(
-            hit.map(|(o, v)| (o.names[0].clone(), v)),
-            Some(("-I".into(), "héllo".into()))
+            hit.map(|(o, at)| (o.names[0].as_str(), &"-I:héllo"[at..])),
+            Some(("-I", "héllo"))
         );
     }
 

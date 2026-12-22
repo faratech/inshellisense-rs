@@ -172,6 +172,10 @@ fn remember(cache: Option<&Path>, resolved: &str, verdict: Option<bool>) -> bool
     }
 }
 
+/// Part of every fingerprint: raise it when cached specs written by an earlier
+/// release would be read differently now.
+const CACHE_FORMAT: u8 = 2;
+
 /// `~/.inshellisense/coreutils/<fingerprint>/`, keyed by the binary's identity
 /// so an upgraded coreutils re-probes instead of serving a stale utility list.
 fn binary_fingerprint(binary: &Path) -> Option<String> {
@@ -184,6 +188,7 @@ fn binary_fingerprint(binary: &Path) -> Option<String> {
         .as_nanos();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for bytes in [
+        &[CACHE_FORMAT][..],
         binary.to_string_lossy().as_bytes(),
         &meta.len().to_le_bytes()[..],
         &mtime.to_le_bytes()[..],

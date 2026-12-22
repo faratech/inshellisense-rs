@@ -262,7 +262,9 @@ impl Registry {
         inner.frame_data = frame_data;
         for (key, (frame, offset, len, names, icon, priority)) in index.specs {
             for alias in names.iter().skip(1) {
-                if *alias != key {
+                // `dotnet/dotnet-test` is also called `test`, but only below
+                // `dotnet` (#239).
+                if *alias != key && !key.contains('/') {
                     inner.aliases.insert(alias.clone(), key.clone());
                 }
             }
@@ -379,21 +381,21 @@ impl Registry {
         }
     }
 
-    /// Register a spec under every one of its root names.
+    /// Register a spec under its primary name, with its other names as
+    /// aliases.
     ///
-    /// Keying only on `names[0]` left 48 bundled specs unreachable by their
-    /// aliases — typing `R`, `Rscript`, or `StepZen` resolved to nothing even
-    /// though the spec declares those names.
+    /// An alias never replaces a command that has a spec of its own: a user
+    /// spec named `["hub", "git"]` used to take over `git` (#246).
     pub fn insert(&mut self, spec: Subcommand) {
-        let names = spec.names.clone();
         let inner = self.inner_mut();
-        let Some((primary, aliases)) = names.split_first() else {
+        let Some((primary, aliases)) = spec.names.split_first() else {
             return;
         };
-        for alias in aliases {
-            inner.specs.insert(alias.clone(), Box::new(spec.clone()));
+        let primary = primary.clone();
+        for alias in aliases.iter().filter(|alias| **alias != primary) {
+            inner.aliases.insert(alias.clone(), primary.clone());
         }
-        inner.specs.insert(primary.clone(), Box::new(spec));
+        inner.specs.insert(primary, Box::new(spec));
     }
 
     /// Look up a spec by command name. If the spec hasn't been parsed
@@ -812,5 +814,47 @@ mod tests {
             assert_eq!(reg.get(key).unwrap().name(), "two");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #246: whatever order they are added in, a command's own spec wins over
+    /// another spec's alias.
+    #[test]
+    fn an_alias_never_replaces_a_command() {
+        let spec = |names: &[&str]| Subcommand {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            description: Some(names[0].into()),
+            ..Default::default()
+        };
+        for hub_first in [true, false] {
+            let mut reg = Registry::default();
+            let mut specs = vec![spec(&["hub", "git", "hb"]), spec(&["git"])];
+            if !hub_first {
+                specs.reverse();
+            }
+            specs.into_iter().for_each(|s| reg.insert(s));
+            for (name, expected) in [("git", "git"), ("hub", "hub"), ("hb", "hub")] {
+                let got = reg.get(name).unwrap().description.as_deref();
+                assert_eq!(got, Some(expected), "{name}, hub first: {hub_first}");
+            }
+        }
+        // Nor one of the bundled commands.
+        let mut reg = Registry::new_with_options(false);
+        reg.insert(spec(&["my-hub", "git"]));
+        assert_ne!(
+            reg.get("git").unwrap().description.as_deref(),
+            Some("my-hub")
+        );
+    }
+
+    /// #239: `dotnet/dotnet-test` is also called `test`, but only below
+    /// `dotnet`.
+    #[test]
+    fn nested_specs_define_no_commands() {
+        let reg = Registry::new_with_options(false);
+        assert!(reg.get("dotnet/dotnet-test").is_some());
+        let inner = reg.lock();
+        for (alias, key) in &inner.aliases {
+            assert!(!key.contains('/'), "{alias} -> {key}");
+        }
     }
 }

@@ -232,37 +232,18 @@ pub fn expand_active_segment_for(
     aliases: &HashMap<String, String>,
     flavor: crate::spec::ShellFlavor,
 ) -> String {
-    let segment_start = crate::spec::parser::segment_start(line, flavor);
-    let leading_ws = line[segment_start..]
-        .char_indices()
-        .find(|(_, c)| !c.is_whitespace())
-        .map(|(idx, _)| idx)
-        .unwrap_or_else(|| line[segment_start..].len());
-    let word_start = segment_start + leading_ws;
-    let Some((word_len, word)) = first_word(&line[word_start..]) else {
-        return line.to_string();
-    };
-    let Some(expansion) = aliases.get(word) else {
-        return line.to_string();
-    };
-    let mut out = String::with_capacity(line.len() - word.len() + expansion.len());
-    out.push_str(&line[..word_start]);
-    out.push_str(expansion);
-    out.push_str(&line[word_start + word_len..]);
-    out
-}
-
-fn first_word(s: &str) -> Option<(usize, &str)> {
-    let end = s
-        .char_indices()
-        .find(|(_, c)| c.is_whitespace())
-        .map(|(idx, _)| idx)
-        .unwrap_or_else(|| s.len());
-    if end == 0 {
-        None
-    } else {
-        Some((end, &s[..end]))
+    // Shells look at the expansion's own first word again, but never expand
+    // the same alias twice: `ls='ls --color'` ends there (#156).
+    let mut expanded = line.to_string();
+    let mut used = std::collections::HashSet::new();
+    while !aliases.is_empty()
+        && let Some(word) = crate::spec::parser::command_word(&expanded, flavor)
+        && let Some((name, value)) = aliases.get_key_value(&expanded[word.clone()])
+        && used.insert(name)
+    {
+        expanded.replace_range(word, value);
     }
+    expanded
 }
 
 #[cfg(test)]
@@ -581,5 +562,32 @@ mod tests {
             expand_active_segment("echo ok && gs -s", &aliases),
             "echo ok && git status -s"
         );
+    }
+
+    /// #156: `ga` → `g add` → `git add`, and no loop on an alias that names
+    /// itself or on two that name each other.
+    #[test]
+    fn aliases_expand_through_other_aliases() {
+        let aliases: HashMap<String, String> = [
+            ("g", "git"),
+            ("ga", "g add"),
+            ("ls", "ls --color"),
+            ("a", "b x"),
+            ("b", "a y"),
+            ("gl", "LANG=C g log"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        for (line, expected) in [
+            ("ga -", "git add -"),
+            ("ls -", "ls --color -"),
+            ("a z", "a y x z"),
+            ("FOO=1 ga -", "FOO=1 git add -"),
+            ("gl -", "LANG=C git log -"),
+            ("echo $(ga -", "echo $(git add -"),
+            ("echo ga", "echo ga"),
+        ] {
+            assert_eq!(expand_active_segment(line, &aliases), expected, "{line}");
+        }
     }
 }
