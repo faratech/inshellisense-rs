@@ -919,9 +919,9 @@ pub fn run_wrapped(
     let mut worker_alive = true;
     let history_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // Written on in one piece, so no larger than a terminal takes without
-    // blocking: at 64 KiB bulk output took a third longer than at 16.
-    let mut pty_buf = vec![0u8; 16 * 1024];
+    // Small, so that the terminal is drawing one part while the shell writes
+    // the next: with 16 KiB bulk output took a quarter longer.
+    let mut pty_buf = [0u8; 4096];
     let mut stdin_buf = [0u8; 1024];
     let mut cursor_reports = CursorReports::default();
     // Resized behind a full-screen program: ask at the next prompt.
