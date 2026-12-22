@@ -1,10 +1,13 @@
-# Idempotency guard. This file is loaded as bash's `--init-file` in a wrapped
-# session, and may also be sourced from `~/.bashrc` via the generated
-# `init.sh`. Without this guard the second load re-registers every prompt hook.
-if [ -n "${__is_integration_loaded:-}" ]; then
+# This file is loaded as bash's `--init-file` in a wrapped session, through the
+# generated `init.sh` in the user's `~/.bashrc`, and again whenever the user
+# re-sources that file. Definitions may run twice; the hook at the end is
+# installed only when it is no longer part of PROMPT_COMMAND.
+
+# Reached from the startup files sourced below: the outer load installs the hook
+# once they are done, so that it runs after everything they add.
+if [ -n "${__is_integration_loading:-}" ]; then
 	return 0 2>/dev/null || true
 fi
-__is_integration_loaded=1
 
 # Source the user's startup files ONLY when bash skipped them because we were
 # passed as `--init-file`. When this script is reached from `~/.bashrc`, bash
@@ -15,7 +18,8 @@ __is_integration_loaded=1
 # `~/.bashrc` themselves — take the other branch.
 if [ "${INSH_RS_BASH_INIT_FILE:-}" = "1" ]; then
 	unset INSH_RS_BASH_INIT_FILE
-	if [ -z "$ISTERM_LOGIN" ]; then
+	__is_integration_loading=1
+	if [ -z "${ISTERM_LOGIN:-}" ]; then
 		if [ -r ~/.bashrc ]; then
 			. ~/.bashrc
 		fi
@@ -34,6 +38,7 @@ if [ "${INSH_RS_BASH_INIT_FILE:-}" = "1" ]; then
 			. ~/.profile
 		fi
 	fi
+	unset __is_integration_loading
 fi
 
 # bash-preexec is deliberately not loaded: nothing here needs a preexec hook,
@@ -75,19 +80,15 @@ __is_update_cwd() {
 	builtin printf '\e]6973;CWD;%s\a' "$__is_escaped"
 }
 
-if [[ -n "${bash_preexec_imported:-}" ]]; then
-    precmd_functions+=(__is_precmd)
-fi
-
 __is_precmd() {
 	__is_update_cwd
 	__is_update_prompt
 }
 
 __is_update_prompt() {
-	if [[ "$__is_custom_PS1" == "" || "$__is_custom_PS1" != "$PS1" ]]; then
-        __is_original_PS1=$PS1
-		if [[ $ISTERM_TESTING == "1" ]]; then
+	if [[ -z "${__is_custom_PS1:-}" || "$__is_custom_PS1" != "${PS1:-}" ]]; then
+        __is_original_PS1=${PS1:-}
+		if [[ "${ISTERM_TESTING:-}" == "1" ]]; then
 			__is_original_PS1="> "
 		fi
         # Prompt escapes rather than command substitutions: no subshell.
@@ -101,39 +102,78 @@ __is_update_prompt() {
 	fi
 }
 
-__is_prompt_cmd_original() {
-	for cmd in "${__is_original_prompt_command[@]}"; do
-		eval "${cmd:-}"
+__is_set_status() {
+	return "$1"
+}
+
+# Run the PROMPT_COMMAND elements that load number $1 replaced, each with $2 —
+# the status of the user's last command — as `$?`, as bash itself does.
+#
+# A prompt framework can save our hook and call it from its own, and a later
+# load then wraps that framework's hook. The nested call must run what the
+# *earlier* load replaced, or it would call itself forever.
+__is_run_prompt_commands() {
+	builtin local __is_list="__is_prompt_commands_$1[@]" __is_command
+	for __is_command in "${!__is_list}"; do
+		__is_set_status "$2"
+		eval "${__is_command:-}"
 	done
-	__is_precmd
+}
+
+# Sets __is_nested when one of our hooks is already running further up.
+__is_run_hook() {
+	__is_nested=${__is_prompt_level:+1}
+	builtin local __is_prompt_level=${__is_prompt_level:-$(( __is_load_count + 1 ))}
+	__is_prompt_level=$(( __is_prompt_level - 1 ))
+	if (( __is_prompt_level > 0 )); then
+		__is_run_prompt_commands "$__is_prompt_level" "$1"
+	fi
+}
+
+__is_prompt_cmd_original() {
+	builtin local __is_status=$? __is_nested
+	__is_run_hook "$__is_status"
+	[[ -n "$__is_nested" ]] || __is_precmd
 }
 
 # handles when a user's PROMPT_COMMAND resets their prompt after the precmd hook is triggered
 __is_prompt_cmd_safe() {
-	for cmd in "${__is_original_prompt_command[@]}"; do
-		eval "${cmd:-}"
-	done
-	if [[ "$PS1" != "$__is_safe_PS1" ]]; then 
+	builtin local __is_status=$? __is_nested
+	__is_run_hook "$__is_status"
+	if [[ -z "$__is_nested" && "${PS1:-}" != "${__is_safe_PS1:-}" ]]; then
 		__is_precmd
 		__is_safe_PS1="$PS1"
 	fi
 }
 
+# With bash-preexec the precmd hook goes through its list as well.
+if [[ -n "${bash_preexec_imported:-}" && " ${precmd_functions[*]:-} " != *" __is_precmd "* ]]; then
+	precmd_functions+=(__is_precmd)
+fi
+
+# Install the hook unless PROMPT_COMMAND still reaches one of ours. "Was this
+# file loaded before" is the wrong question: a re-sourced `~/.bashrc` that
+# assigns PROMPT_COMMAND removes the hook, and the prompt was then never marked
+# again.
+#
 # PROMPT_COMMAND may be an array (bash 5.1+): keep every element, and unset it
 # before replacing it so the remaining elements do not run a second time.
-__is_original_prompt_command=("${PROMPT_COMMAND[@]}")
-if [[ -z "${bash_preexec_imported:-}" ]]; then
-	unset PROMPT_COMMAND
-	if [[ -n "${__is_original_prompt_command:-}" && "${__is_original_prompt_command:-}" != "__is_precmd" ]]; then
-		PROMPT_COMMAND=__is_prompt_cmd_original
-	else
-		PROMPT_COMMAND=__is_precmd
-	fi
-else
-	if [[ -n "${__is_original_prompt_command:-}" && "${__is_original_prompt_command:-}" != "__is_precmd" ]]; then
+__is_prompt_command="${PROMPT_COMMAND[*]:-}"
+if [[ "$__is_prompt_command" != *__is_prompt_cmd_* && "$__is_prompt_command" != *__is_precmd* ]]; then
+	__is_load_count=$(( ${__is_load_count:-0} + 1 ))
+	eval "__is_prompt_commands_$__is_load_count=(\${PROMPT_COMMAND[@]+\"\${PROMPT_COMMAND[@]}\"})"
+	if [[ -z "${bash_preexec_imported:-}" ]]; then
+		unset PROMPT_COMMAND
+		if [[ -n "$__is_prompt_command" ]]; then
+			PROMPT_COMMAND=__is_prompt_cmd_original
+		else
+			PROMPT_COMMAND=__is_precmd
+		fi
+	elif [[ -n "$__is_prompt_command" ]]; then
 		unset PROMPT_COMMAND
 		PROMPT_COMMAND=__is_prompt_cmd_safe
 	fi
 fi
+unset __is_prompt_command
 
 __is_precmd

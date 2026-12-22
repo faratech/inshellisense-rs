@@ -142,6 +142,21 @@ pub fn upstream_config_files() -> Vec<PathBuf> {
     out
 }
 
+/// The directory zsh reads the *user's* startup files from.
+///
+/// While a wrapped zsh starts, `ZDOTDIR` names our own wrapper directory and
+/// `USER_ZDOTDIR` the user's. Taking `ZDOTDIR` at face value there made
+/// `is init zsh --install-rc` edit a generated file that the next start
+/// overwrites.
+pub fn user_zdotdir() -> Option<PathBuf> {
+    let ours = zsh_dotdir();
+    ["ZDOTDIR", "USER_ZDOTDIR"]
+        .into_iter()
+        .filter_map(absolute_dir_var)
+        .find(|dir| Some(dir) != ours.as_ref())
+        .or_else(home)
+}
+
 /// Resolve a shell's rc file (absolute path). Returns None for shells
 /// whose rc file needs runtime resolution (e.g. pwsh's `$PROFILE`).
 ///
@@ -150,7 +165,7 @@ pub fn upstream_config_files() -> Vec<PathBuf> {
 /// shell never reads, so `is init` silently had no effect.
 pub fn shell_rc_file(shell: Shell) -> Option<PathBuf> {
     match shell {
-        Shell::Zsh => Some(absolute_dir_var("ZDOTDIR").or_else(home)?.join(".zshrc")),
+        Shell::Zsh => Some(user_zdotdir()?.join(".zshrc")),
         #[cfg(unix)]
         Shell::Fish => Some(config_dir()?.join("fish").join("config.fish")),
         _ => Some(home()?.join(shell.rc_file_relative()?)),
@@ -172,8 +187,14 @@ mod tests {
             unsafe { std::env::set_var(name, value) };
             assert_eq!(absolute_dir_var(name), None, "value {value:?}");
         }
-        unsafe { std::env::set_var(name, "/abs/dir") };
-        assert_eq!(absolute_dir_var(name), Some(PathBuf::from("/abs/dir")));
+        // `/abs/dir` has no drive, so it is not absolute on Windows.
+        let absolute = if cfg!(windows) {
+            r"C:\abs\dir"
+        } else {
+            "/abs/dir"
+        };
+        unsafe { std::env::set_var(name, absolute) };
+        assert_eq!(absolute_dir_var(name), Some(PathBuf::from(absolute)));
         unsafe { std::env::remove_var(name) };
         assert_eq!(absolute_dir_var(name), None);
     }

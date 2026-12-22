@@ -11,9 +11,9 @@
     "bundle": "tsx bundle.ts"
   },
   "dependencies": {
-    "ts-morph": "^28.0.0",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "ts-morph": "^29.0.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   },
   "devDependencies": {
     "@types/node": "^26.6.12"

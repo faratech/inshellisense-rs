@@ -172,6 +172,10 @@ fn remember(cache: Option<&Path>, resolved: &str, verdict: Option<bool>) -> bool
     }
 }
 
+/// Part of every fingerprint: raise it when cached specs written by an earlier
+/// release would be read differently now.
+const CACHE_FORMAT: u8 = 2;
+
 /// `~/.inshellisense/coreutils/<fingerprint>/`, keyed by the binary's identity
 /// so an upgraded coreutils re-probes instead of serving a stale utility list.
 fn binary_fingerprint(binary: &Path) -> Option<String> {
@@ -184,6 +188,7 @@ fn binary_fingerprint(binary: &Path) -> Option<String> {
         .as_nanos();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for bytes in [
+        &[CACHE_FORMAT][..],
         binary.to_string_lossy().as_bytes(),
         &meta.len().to_le_bytes()[..],
         &mtime.to_le_bytes()[..],
@@ -1186,15 +1191,15 @@ Options:
         let dir = crate::test_support::unique_temp_dir("binary-fingerprint");
         let binary = dir.join("coreutils");
         let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // Windows sets file times only through a writable handle.
+        let writable = || File::options().write(true).open(&binary).unwrap();
         std::fs::write(&binary, b"first").unwrap();
-        File::open(&binary)
-            .unwrap()
+        writable()
             .set_times(FileTimes::new().set_modified(stamp + Duration::from_millis(100)))
             .unwrap();
         let first = binary_fingerprint(&binary).unwrap();
         std::fs::write(&binary, b"other").unwrap();
-        File::open(&binary)
-            .unwrap()
+        writable()
             .set_times(FileTimes::new().set_modified(stamp + Duration::from_millis(200)))
             .unwrap();
         let second = binary_fingerprint(&binary).unwrap();

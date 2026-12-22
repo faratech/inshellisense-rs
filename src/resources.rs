@@ -425,12 +425,14 @@ fn zsh_dotdir_contents(shell_dir: &str) -> Vec<(&'static str, String)> {
          if [[ -n \"${{USER_ZDOTDIR:-}}\" && \"${{HISTFILE:-}}\" == \"$ZDOTDIR/.zsh_history\" ]]; then\n\
              HISTFILE=\"$USER_ZDOTDIR/.zsh_history\"\n\
          fi\n\
-         if [[ -n \"${{USER_ZDOTDIR:-}}\" && -f \"${{USER_ZDOTDIR}}/.zshrc\" ]]; then\n\
-             IS_ZDOTDIR=$ZDOTDIR\n\
+         if [[ -n \"${{USER_ZDOTDIR:-}}\" ]]; then\n\
              ZDOTDIR=$USER_ZDOTDIR\n\
-             source \"$ZDOTDIR/.zshrc\"\n\
+             if [[ -f \"$ZDOTDIR/.zshrc\" ]]; then\n\
+                 source \"$ZDOTDIR/.zshrc\"\n\
+             fi\n\
+             # Left on the user's directory: a login shell reads its .zlogin\n\
+             # from there, and nothing in the session sees ours.\n\
              USER_ZDOTDIR=$ZDOTDIR\n\
-             ZDOTDIR=$IS_ZDOTDIR\n\
          fi\n\
          if [[ -f '{sd}/shellIntegration-rc.zsh' ]]; then\n\
              source '{sd}/shellIntegration-rc.zsh'\n\
@@ -716,8 +718,8 @@ mod tests {
 
     /// #223: the user's .zshrc runs with its own ZDOTDIR, as their
     /// .zshenv/.zprofile/.zlogin already do, so `${ZDOTDIR:-$HOME}` paths in
-    /// it resolve to their files; the wrapper's is restored afterwards so a
-    /// login shell still finds the wrapper .zlogin.
+    /// it resolve to their files. It stays there afterwards: the session is the
+    /// user's, and a login shell reads their .zlogin from it directly.
     #[cfg(unix)]
     #[test]
     fn generated_zsh_rc_sources_the_user_rc_with_the_user_zdotdir() {
@@ -752,7 +754,7 @@ mod tests {
         assert_eq!(seen.trim_end(), format!("rc:{}", user.display()));
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim_end(),
-            format!("after:{}", dir.display())
+            format!("after:{}", user.display())
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -926,6 +928,221 @@ mod tests {
         let ends = text.matches("\x1b]6973;PE\x07").count();
         assert!(starts >= 3, "{text:?}");
         assert_eq!(starts, ends, "{text:?}");
+    }
+
+    /// Start `argv` on a PTY, wait for the first prompt, send each line and
+    /// wait for the prompt after it. Returns everything printed and whether
+    /// every prompt was marked.
+    #[cfg(unix)]
+    fn run_lines(argv: &[String], env: &[(String, String)], lines: &[&str]) -> (String, bool) {
+        use crate::platform::{PtyHandle, UnixPty};
+        let mut pty = UnixPty::spawn(&argv[0], argv, env, 24, 200).unwrap();
+        let mut output = Vec::new();
+        let prompts = |n: usize| move |out: &[u8]| occurrences(out, PROMPT_END) >= n;
+        let mut marked = read_until(&pty, &mut output, 10_000, prompts(1));
+        for line in lines {
+            if !marked {
+                break;
+            }
+            let seen = occurrences(&output, PROMPT_END);
+            pty.pty_write(line.as_bytes());
+            pty.pty_write(b"\r");
+            marked = read_until(&pty, &mut output, 3_000, prompts(seen + 1));
+        }
+        pty.pty_write(b"exit\r");
+        read_until(&pty, &mut output, 300, |_| false);
+        pty.close();
+        let _ = pty.try_wait();
+        (String::from_utf8_lossy(&output).into_owned(), marked)
+    }
+
+    /// A bash started with `rc` as its rc file; `{script}` in `rc` is the path
+    /// of the integration script. Returns the output, whether every prompt was
+    /// marked, and `$HOME/log`.
+    #[cfg(unix)]
+    fn bash_session(name: &str, rc: &str, lines: &[&str]) -> (String, bool, String) {
+        let bash = crate::platform::find_on_path("bash").unwrap();
+        let dir = crate::test_support::unique_temp_dir(name);
+        let script = dir.join("shellIntegration.bash");
+        fs::write(&script, vendored_script("shellIntegration.bash")).unwrap();
+        fs::write(
+            dir.join("rc"),
+            rc.replace("{script}", script.to_str().unwrap()),
+        )
+        .unwrap();
+        let home = dir.to_str().unwrap().to_owned();
+        let env = [
+            ("HOME".to_owned(), home.clone()),
+            ("HISTFILE".to_owned(), format!("{home}/hist")),
+            ("PS1".to_owned(), "> ".to_owned()),
+        ];
+        let argv = [
+            bash,
+            "--noprofile".to_owned(),
+            "--rcfile".to_owned(),
+            format!("{home}/rc"),
+            "-i".to_owned(),
+        ];
+        let (text, marked) = run_lines(&argv, &env, lines);
+        let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
+        fs::remove_dir_all(&dir).unwrap();
+        (text, marked, log)
+    }
+
+    /// Re-sourcing an rc file that assigns PS1 and PROMPT_COMMAND, as most do,
+    /// removes our markers and our hook; the script has to put both back rather
+    /// than trust that it was loaded once.
+    #[cfg(unix)]
+    #[test]
+    fn bash_integration_survives_resourcing_the_rc_file() {
+        let (text, marked, log) = bash_session(
+            "rs-bash-resource",
+            "PS1='> '\nPROMPT_COMMAND='echo x >> \"$HOME/log\"'\nsource '{script}'\n",
+            &["source \"$HOME/rc\"", "", "source \"$HOME/rc\"", ""],
+        );
+        assert!(marked, "{text:?}");
+        // One run per prompt: the hook must not pile up either.
+        assert_eq!(log.lines().count(), 5, "{text:?}");
+    }
+
+    /// starship and others save PROMPT_COMMAND, run it from their own hook and
+    /// set PS1 afterwards. Wrapping that hook again must not make ours call
+    /// itself, and must still run what it replaced the first time.
+    #[cfg(unix)]
+    #[test]
+    fn bash_integration_wraps_a_framework_that_saved_our_hook() {
+        let (text, marked, log) = bash_session(
+            "rs-bash-framework",
+            "[ -n \"$PROMPT_COMMAND\" ] || PROMPT_COMMAND='echo first >> \"$HOME/log\"'\n\
+             source '{script}'\n\
+             framework() { eval \"$saved\"; PS1='fw> '; }\n\
+             saved=$PROMPT_COMMAND PROMPT_COMMAND=framework\n\
+             source '{script}'\n",
+            &["", ""],
+        );
+        assert!(marked, "{text:?}");
+        assert!(!text.contains("nesting"), "{text:?}");
+        assert!(
+            text.contains("\x1b]6973;PS\x07fw> \x1b]6973;PE\x07"),
+            "{text:?}"
+        );
+        assert_eq!(log, "first\n".repeat(3), "{text:?}");
+    }
+
+    /// Every PROMPT_COMMAND element sees the status of the user's last command,
+    /// an empty first element does not hide the others (systemd's osc-context
+    /// profile script creates one), and no variable of ours leaks.
+    #[cfg(unix)]
+    #[test]
+    fn bash_prompt_commands_run_as_bash_runs_them() {
+        let (text, marked, log) = bash_session(
+            "rs-bash-status",
+            "PROMPT_COMMAND=('' 'echo \"a=$?\" >> \"$HOME/log\"' 'echo \"b=$?\" >> \"$HOME/log\"')\n\
+             source '{script}'\ncmd=mine\n",
+            &["(exit 7)", "echo \"cmd=[$cmd]\""],
+        );
+        assert!(marked, "{text:?}");
+        assert_eq!(log, "a=0\nb=0\na=7\nb=7\na=0\nb=0\n", "{text:?}");
+        assert!(text.contains("cmd=[mine]"), "{text:?}");
+    }
+
+    /// A zsh whose own .zshrc is `rc`. Returns the output and whether every
+    /// prompt was marked; `None` when zsh is not installed.
+    #[cfg(unix)]
+    fn zsh_session(name: &str, rc: &str, lines: &[&str]) -> Option<(String, bool)> {
+        let zsh = crate::platform::find_on_path("zsh")?;
+        let dir = crate::test_support::unique_temp_dir(name);
+        let script = dir.join("shellIntegration-rc.zsh");
+        fs::write(&script, vendored_script("shellIntegration-rc.zsh")).unwrap();
+        fs::write(
+            dir.join(".zshrc"),
+            rc.replace("{script}", script.to_str().unwrap()),
+        )
+        .unwrap();
+        let home = dir.to_str().unwrap().to_owned();
+        let env = [
+            ("HOME".to_owned(), home.clone()),
+            ("ZDOTDIR".to_owned(), home.clone()),
+            ("HISTFILE".to_owned(), format!("{home}/hist")),
+        ];
+        let result = run_lines(&[zsh, "-d".to_owned(), "-i".to_owned()], &env, lines);
+        fs::remove_dir_all(dir).unwrap();
+        Some(result)
+    }
+
+    /// The zsh counterpart: oh-my-zsh defines zle-line-init outright, and
+    /// `add-zle-hook-widget` saves the installed widget to call it later.
+    #[cfg(unix)]
+    #[test]
+    fn zsh_integration_survives_resourcing_the_rc_file() {
+        for (name, framework) in [
+            (
+                "rs-zsh-resource",
+                "zle-line-init() { : }; zle -N zle-line-init",
+            ),
+            (
+                "rs-zsh-azhw",
+                "autoload -Uz add-zle-hook-widget; fw() { : }; \
+                 add-zle-hook-widget line-init fw",
+            ),
+        ] {
+            for rc in [
+                format!("{framework}\nsource '{{script}}'\nPROMPT='> '\n"),
+                // The init line is not always last.
+                format!("source '{{script}}'\n{framework}\nsource '{{script}}'\nPROMPT='> '\n"),
+            ] {
+                let Some((text, marked)) =
+                    zsh_session(name, &rc, &["source ~/.zshrc", "", "source ~/.zshrc", ""])
+                else {
+                    return;
+                };
+                assert!(marked, "{rc}\n{text:?}");
+                assert!(!text.contains("maximum nested"), "{rc}\n{text:?}");
+                let starts = text.matches("\x1b]6973;PS\x07").count();
+                let ends = text.matches("\x1b]6973;PE\x07").count();
+                assert_eq!((starts, ends), (5, 5), "{rc}\n{text:?}");
+            }
+        }
+    }
+
+    /// A wrapped login zsh reads each of the user's files once and ends up with
+    /// the user's ZDOTDIR.
+    #[cfg(unix)]
+    #[test]
+    fn zsh_login_session_reads_user_files_once_and_keeps_their_zdotdir() {
+        let Some(zsh) = crate::platform::find_on_path("zsh") else {
+            return;
+        };
+        let dir = crate::test_support::unique_temp_dir("rs-zsh-login");
+        let (user, dotdir, shell) = (dir.join("user"), dir.join("dotdir"), dir.join("shell"));
+        for d in [&user, &dotdir, &shell] {
+            fs::create_dir(d).unwrap();
+        }
+        for (name, contents) in zsh_dotdir_contents(shell.to_str().unwrap()) {
+            fs::write(dotdir.join(name), contents).unwrap();
+        }
+        for part in ["env", "login", "profile", "rc"] {
+            let name = format!("shellIntegration-{part}.zsh");
+            fs::write(shell.join(&name), vendored_script(&name)).unwrap();
+        }
+        for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+            fs::write(user.join(name), format!("echo '{name}' >> \"$HOME/log\"\n")).unwrap();
+        }
+        let env = [
+            ("HOME".to_owned(), dir.display().to_string()),
+            ("ZDOTDIR".to_owned(), dotdir.display().to_string()),
+            ("USER_ZDOTDIR".to_owned(), user.display().to_string()),
+        ];
+        let argv = [zsh, "--login".to_owned(), "-d".to_owned(), "-i".to_owned()];
+        let (text, marked) = run_lines(&argv, &env, &["echo \"zd=[$ZDOTDIR]\""]);
+        let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(marked, "{text:?}");
+        assert_eq!(log, ".zshenv\n.zprofile\n.zshrc\n.zlogin\n", "{text:?}");
+        assert!(
+            text.contains(&format!("zd=[{}]", user.display())),
+            "{text:?}"
+        );
     }
 
     #[test]

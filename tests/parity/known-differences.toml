@@ -23,13 +23,6 @@ justification = "Rust includes the actual aws command. Microsoft excludes it fro
 
 [[difference]]
 category = "complete"
-case = "single-char-p"
-reason_prefix = "top[1]: upstream=pageres ours=pack"
-details = ["top[1]: upstream=pageres ours=pack", "top[2]: upstream=palera1n ours=pageres", "top[3]: upstream=pandoc ours=palera1n", "top[4]: upstream=paper ours=pandoc"]
-justification = "Rust includes the pack command in the broader bundled corpus."
-
-[[difference]]
-category = "complete"
 case = "git-subcommands"
 reason_prefix = "missing from ours: See"
 details = ["missing from ours: See"]

@@ -55,6 +55,26 @@ pub(crate) fn with_token_context<T>(context: Option<u64>, run: impl FnOnce() -> 
     run()
 }
 
+/// Bumped at every new prompt; part of each token context (see
+/// [`invalidate_token_memo`]).
+static MEMO_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn memo_epoch() -> u64 {
+    MEMO_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Forget memoized script output: a command has run since, and may have
+/// changed what the scripts report. `git checkout -b new` followed by
+/// `git checkout ` offered the old branches for up to 30 s, because the text
+/// before the token is the same in both lines.
+///
+/// Output stored so far, and that of a run still in flight, belongs to the
+/// previous epoch's contexts. Nothing asks for those again; they leave the
+/// small memo by age or when a newer context needs the slot.
+pub(crate) fn invalidate_token_memo() {
+    MEMO_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn current_token_context() -> Option<u64> {
     TOKEN_CONTEXT.with(std::cell::Cell::get)
 }
@@ -213,7 +233,12 @@ pub fn suggestions_for_arg(
     history: Option<&[String]>,
     help_subcommands: &[Subcommand],
 ) -> Vec<Suggestion> {
-    let mut out: Vec<Suggestion> = arg.suggestions.clone();
+    let mut out: Vec<Suggestion> = arg
+        .suggestions
+        .iter()
+        .filter(|s| !s.hidden)
+        .cloned()
+        .collect();
 
     // Templates listed in the `templates` field do NOT add a `..` entry
     // (upstream `ls `/`vim ` omit it); the generator form does (see below).
@@ -634,25 +659,49 @@ fn encode_url_part(input: &str) -> String {
     encoded
 }
 
+/// Could `name` be (the start of) a package name in the public registry:
+/// `name` or `@scope/name`?
+///
+/// `npm install` takes much more than names — tarball and git URLs, which may
+/// carry credentials (`git+https://TOKEN@host/repo`), `user/repo` shorthands
+/// and local paths. None of those can match a registry entry, so none of them
+/// may be sent to it.
+fn is_registry_package_name(name: &str) -> bool {
+    fn part(s: &str) -> bool {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    }
+    // The registry's own limit.
+    if name.len() > 214 {
+        return false;
+    }
+    match name.strip_prefix('@') {
+        // Still typing: `@scope`, `@scope/`.
+        Some(scoped) => match scoped.split_once('/') {
+            Some((scope, "")) => part(scope),
+            Some((scope, rest)) => part(scope) && part(rest),
+            None => part(scoped),
+        },
+        None => part(name),
+    }
+}
+
+/// Split `name@version` at the `@` that is not a scope marker.
+fn split_package_version(typed: &str) -> (&str, bool) {
+    let scope = usize::from(typed.starts_with('@'));
+    match typed[scope..].find('@') {
+        Some(at) => (&typed[..scope + at], true),
+        None => (typed, false),
+    }
+}
+
 fn npm_registry(cwd: &str, prefix: &str) -> Vec<Suggestion> {
-    if prefix.is_empty()
-        || prefix.starts_with('-')
-        || prefix.len() > 256
-        || prefix.chars().any(char::is_whitespace)
-    {
+    let (name, has_version) = split_package_version(prefix);
+    if !is_registry_package_name(name) {
         return Vec::new();
     }
-    let version = prefix
-        .strip_prefix('@')
-        .unwrap_or(prefix)
-        .split_once('@')
-        .map(|(name, _)| {
-            if prefix.starts_with('@') {
-                format!("@{name}")
-            } else {
-                name.to_owned()
-            }
-        });
+    let version = has_version.then(|| name.to_owned());
     let (url, accept) = match &version {
         Some(pkg) => (
             format!("https://registry.npmjs.org/{}", encode_url_part(pkg)),
@@ -1145,9 +1194,34 @@ struct ListedEntry {
 /// milliseconds each time (#232).
 struct DirListing {
     dir: std::path::PathBuf,
-    modified: std::time::SystemTime,
+    stamp: DirStamp,
     listed: std::time::SystemTime,
     entries: Arc<Vec<ListedEntry>>,
+}
+
+/// What identifies a directory's contents. The mtime alone is not enough: a
+/// symlink can be re-pointed at another directory with the same mtime, which
+/// is the normal case in a Nix store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirStamp {
+    modified: std::time::SystemTime,
+    /// Device, inode, and change time.
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl DirStamp {
+    fn of(dir: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(dir).ok()?;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
 }
 
 /// The most recently listed directories.
@@ -1160,21 +1234,28 @@ thread_local! {
     static DIRECTORY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A listing is reused while the directory's mtime is unchanged — unless that
+/// A listing is reused while the directory's stamp is unchanged — unless its
 /// mtime was within this window of the listing, where a coarse timestamp
 /// could hide a later change (the same rule git applies to its index).
 const LISTING_RACY_WINDOW: Duration = Duration::from_secs(2);
+/// Some filesystems never move a directory's timestamps (`/proc` keeps its
+/// boot time), so no stamp vouches for a listing for longer than this.
+const LISTING_MAX_AGE: Duration = Duration::from_secs(3);
 
 fn directory_entries(target: &Path) -> Option<Arc<Vec<ListedEntry>>> {
-    let modified = std::fs::metadata(target).and_then(|m| m.modified()).ok();
-    if let Some(modified) = modified {
+    let stamp = DirStamp::of(target);
+    if let Some(stamp) = stamp {
         let listings = LISTINGS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(listing) = listings.iter().find(|l| l.dir == target)
-            && listing.modified == modified
+            && listing.stamp == stamp
             && listing
                 .listed
-                .duration_since(modified)
+                .duration_since(stamp.modified)
                 .is_ok_and(|age| age > LISTING_RACY_WINDOW)
+            && listing
+                .listed
+                .elapsed()
+                .is_ok_and(|age| age < LISTING_MAX_AGE)
         {
             return Some(listing.entries.clone());
         }
@@ -1207,7 +1288,7 @@ fn directory_entries(target: &Path) -> Option<Arc<Vec<ListedEntry>>> {
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let entries = Arc::new(entries);
-    if let Some(modified) = modified {
+    if let Some(stamp) = stamp {
         let mut listings = LISTINGS.lock().unwrap_or_else(|e| e.into_inner());
         listings.retain(|l| l.dir != target);
         if listings.len() >= LISTINGS_KEPT {
@@ -1215,7 +1296,7 @@ fn directory_entries(target: &Path) -> Option<Arc<Vec<ListedEntry>>> {
         }
         listings.push(DirListing {
             dir: target.to_path_buf(),
-            modified,
+            stamp,
             listed,
             entries: entries.clone(),
         });
@@ -2698,6 +2779,148 @@ mod tests {
         assert!(names("", false).contains(&"delta".to_string()));
         assert_eq!(reads(), before + 4);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The same words before the token do not mean the same output once a
+    /// command has run: `git checkout -b new`, then `git checkout ` again.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_prompt_runs_uncached_scripts_again() {
+        let dir = crate::test_support::unique_temp_dir("token-memo-prompt");
+        let state = dir.join("state");
+        let mut registry = crate::spec::Registry::default();
+        registry.insert(Subcommand {
+            names: vec!["memo-prompt".into()],
+            args: vec![Arg {
+                generators: vec![Generator::Script {
+                    input: ScriptInput::Shell {
+                        script: format!("cat '{}'", state.display()),
+                    },
+                    split_on: None,
+                    post_process: Default::default(),
+                    timeout_ms: 5_000,
+                    cache: None,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let engine = crate::suggest::Engine::new(registry, Vec::new());
+        let offered = || {
+            engine
+                .suggest_blob_with_token("memo-prompt ", dir.to_str().unwrap())
+                .0
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+        };
+        std::fs::write(&state, "old\n").unwrap();
+        assert_eq!(offered(), ["old"]);
+        std::fs::write(&state, "old\nnew\n").unwrap();
+        invalidate_token_memo();
+        assert_eq!(offered(), ["old", "new"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Contents, not just an mtime: a symlink re-pointed at a directory with
+    /// the same mtime (every path in a Nix store) lists the new target.
+    #[cfg(unix)]
+    #[test]
+    fn repointed_symlink_is_listed_again() {
+        use std::time::{Duration, SystemTime};
+        let dir = crate::test_support::unique_temp_dir("listing-link");
+        let old = SystemTime::now() - Duration::from_secs(600);
+        for (target, file) in [("one", "first"), ("two", "second")] {
+            let target = dir.join(target);
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join(file), "").unwrap();
+            std::fs::File::open(&target)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let link = dir.join("current");
+        let list = || -> Vec<String> {
+            list_paths(link.to_str().unwrap(), "", false, false)
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        };
+        std::os::unix::fs::symlink(dir.join("one"), &link).unwrap();
+        assert_eq!(list(), ["first"]);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.join("two"), &link).unwrap();
+        assert_eq!(list(), ["second"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `/proc` keeps its boot-time mtime while processes come and go.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_listing_is_refreshed() {
+        let listed = |pid: u32| {
+            list_paths("/proc", "", true, false)
+                .iter()
+                .any(|s| s.name == pid.to_string())
+        };
+        listed(0);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + LISTING_MAX_AGE + Duration::from_secs(2);
+        let mut seen = listed(child.id());
+        while !seen && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            seen = listed(child.id());
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(seen);
+    }
+
+    #[test]
+    fn only_registry_names_are_looked_up() {
+        for name in [
+            "react",
+            "lodash.get",
+            "JSONStream",
+            "@types",
+            "@types/",
+            "@types/node",
+            "a",
+        ] {
+            assert!(is_registry_package_name(name), "{name}");
+        }
+        for other in [
+            "",
+            "-D",
+            "@",
+            "@/x",
+            ".",
+            "./local",
+            "../up",
+            "/abs",
+            "~/home",
+            "user/repo",
+            "@a/b/c",
+            "https:",
+            "https://user:secret",
+            "git+",
+            "git+https://secret",
+            "file:x",
+            "a b",
+            "$TOKEN",
+            "caf\u{e9}",
+        ] {
+            assert!(!is_registry_package_name(other), "{other}");
+        }
+        assert_eq!(split_package_version("react"), ("react", false));
+        assert_eq!(split_package_version("react@^1"), ("react", true));
+        assert_eq!(split_package_version("@a/b"), ("@a/b", false));
+        assert_eq!(split_package_version("@a/b@1"), ("@a/b", true));
+        // An alias or URL after the `@` never becomes part of the name.
+        assert_eq!(split_package_version("x@https://t@h"), ("x", true));
     }
 
     /// #229: within one token context an uncached script runs once; a new

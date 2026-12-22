@@ -92,10 +92,8 @@ impl Shell {
                 // Preserve the user's original ZDOTDIR (so their .zshrc etc.
                 // can still be sourced from the wrapper scripts) and point
                 // zsh at our isolated dotdir.
-                if let Ok(user_zdotdir) = std::env::var("ZDOTDIR") {
-                    env.push(("USER_ZDOTDIR".into(), user_zdotdir));
-                } else if let Some(home) = std::env::var_os("HOME") {
-                    env.push(("USER_ZDOTDIR".into(), home.to_string_lossy().into_owned()));
+                if let Some(dir) = crate::paths::user_zdotdir() {
+                    env.push(("USER_ZDOTDIR".into(), dir.display().to_string()));
                 }
                 env.push(("ZDOTDIR".into(), zsh_dotdir.display().to_string()));
             }
