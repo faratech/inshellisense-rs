@@ -7,23 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-22
+
+Fixes from a full audit, and parity with upstream 0.1.3. Update if you use npm
+completion with private git URLs: see Security.
+
 ### Security
 - `npm install <word>` completion sends a word to the npm registry services only
   if it can be a package name. URLs, which may carry credentials
-  (`git+https://TOKEN@host/repo`), and local paths were sent as typed.
+  (`git+https://TOKEN@host/repo`), and local paths were sent as typed, in
+  0.0.9, 0.0.10 and 0.1.0 (#300). If you typed such a URL in a wrapped session,
+  consider replacing the token.
 - Values from a registry, tool or directory are quoted when accepted even if
-  they carry a separate insert text. An npm dist-tag was inserted as is.
+  they carry a separate insert text. An npm dist-tag was inserted as is (#301).
+
+### Changed
+- `exit` in a session set up by `is init` closes the terminal, with the
+  session's exit status. If `is start` fails, the plain shell stays and says so
+  (#281). `is start` returns 213 when no session came about.
+- The dismiss key (Esc) no longer reaches the shell while a popup is open
+  (#260), and the popup stays up while its replacement is computed (#277).
+- What was typed in full ranks first, then priority, as upstream (#294).
+- Options after an unquoted `is complete` line belong to that line:
+  `is complete ls -s` (#175).
+- A config value that does not fit costs that one setting, not the whole file
+  (#163). Relative `[specs].path` entries start at the config file, and later
+  directories win (#205, #206).
+- A user spec whose alias is the name of another command no longer replaces that
+  command's spec (#246).
+- `sudo `, `time ` and the like list commands before anything is typed (#185).
+- xonsh and cmd offer no history: they used to be given bash's (#250).
+- Cached coreutils specs are rebuilt once.
+
+### Added
+- `suggestion_boundary_action`: at the first and last suggestion, `wait`,
+  `wrap` around, or `exit` to the shell's history (#296).
+- `is specs validate <path>` checks a JSON or TOML spec or a directory of them,
+  and `is doctor` reports spec files that cannot be used (#297, #298).
+  `is specs install aws|az|gcloud` says that they are already bundled.
+- `query_term` for script generators: `cargo build --features a,b` completes
+  `b` (#295).
+- `git` offers your aliases, and `git-<name>` programs such as `git-lfs` (#309).
+- Names are now offered for flyctl, `aws s3api`, Taskwarrior, scarb, amplify,
+  sake, ansible-doc, fig and `cargo --features` (#198, #199, #248, #252).
 
 ### Fixed
-- Re-sourcing `~/.bashrc` or `~/.zshrc` no longer ends completions for the
-  session.
-- Generator output is not reused across commands: after `git checkout -b new`,
-  `git checkout ` offers `new` straight away.
-- Listings of `/proc` and of re-pointed symlinks are no longer stale.
-- A wrapped zsh ends up with the user's `ZDOTDIR`, and
-  `is init zsh --install-rc` never edits our generated `.zshrc`.
-- bash: `PROMPT_COMMAND` elements after an empty first one run, each sees the
-  exit status of the last command, and a user's `cmd` variable is left alone.
+- Commands: quotes, substitutions, redirections, assignments, `--` and unknown
+  options are read the way the shell reads them (#152-#157, #180-#191,
+  #239-#247).
+- rustup and tailscale suggestions are usable as typed (#200). Thanks to XRafik
+  for the contribution (#210).
+- `git checkout` offers `x` for `remotes/origin/x`, `diff`, `merge` and `reset`
+  offer `origin/x`, and worktree marks are gone (#248).
+- `ls *.md` and similar words match files, and an empty working directory means
+  the current one (#169, #172, #184).
+- History: each shell reads its own file the way it writes it. An entry of
+  several lines is offered only if it is one command on one line (#164-#166,
+  #249, #250).
+- Generators: a slow one is shared between keystrokes instead of started again,
+  a failed one is not repeated at each key, and `debounce` is honoured
+  (#254-#258). Their output is not reused after a command has run (#235, #236).
+- Coreutils: failed probes are ignored, and wrapped usage lines understood
+  (#171, #201, #202).
+- Terminal: resizing, right-hand prompts, continuation lines, wide and combining
+  characters no longer put suggestions in the wrong place or end the session
+  (#160-#162, #196, #259-#272).
+- Re-sourcing `~/.bashrc` or `~/.zshrc` no longer ends completions (#237), a
+  wrapped zsh ends up with the user's `ZDOTDIR` (#238), and `PROMPT_COMMAND`
+  hooks run as they do in a plain bash (#282, #283).
+- Init files: a shell that runs one command is left alone, a login shell is
+  wrapped as one, and another program called `is` is not run (#279, #285).
+  xonsh sessions set up by `is init` have completions.
+- `set -u`, zsh `nounset`, PowerShell strict mode and Nushell's vi mode work
+  (#284, #290).
+- `is install` no longer writes `exec is start`, and shell profiles are replaced
+  in one step, keeping symlinks and modes (#168, #207, #209, #280).
+- Config warnings are shown above the first prompt instead of being cleared
+  away (#286).
+- Windows: the idle event loop sleeps instead of using a core, characters typed
+  with Alt codes arrive, and accepting a suggestion no longer deletes a word per
+  character in PowerShell and cmd (#273-#275, #305).
+
+### Dependencies
+- `libc` 0.2.192, `indexmap` 2.15.0; extractor: `ts-morph` 29.0.1, `typescript`
+  7.1.2, `tsx` 4.23.16; CI: Node.js 26.15.1.
 
 ## [0.1.0] - 2026-12-10
 
