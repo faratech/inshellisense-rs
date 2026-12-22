@@ -495,7 +495,8 @@ mod tests {
         let got = capture_stdout(
             "sh",
             &["-c", "echo hello; exec 1>&-; sleep 30"],
-            Duration::from_millis(200),
+            // Git's `sh` can take longer than 200 ms just to start.
+            Duration::from_millis(if cfg!(windows) { 3_000 } else { 200 }),
         );
         assert_eq!(got.as_deref(), Some("hello\n"));
         assert!(

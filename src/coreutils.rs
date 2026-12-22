@@ -1186,15 +1186,15 @@ Options:
         let dir = crate::test_support::unique_temp_dir("binary-fingerprint");
         let binary = dir.join("coreutils");
         let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // Windows sets file times only through a writable handle.
+        let writable = || File::options().write(true).open(&binary).unwrap();
         std::fs::write(&binary, b"first").unwrap();
-        File::open(&binary)
-            .unwrap()
+        writable()
             .set_times(FileTimes::new().set_modified(stamp + Duration::from_millis(100)))
             .unwrap();
         let first = binary_fingerprint(&binary).unwrap();
         std::fs::write(&binary, b"other").unwrap();
-        File::open(&binary)
-            .unwrap()
+        writable()
             .set_times(FileTimes::new().set_modified(stamp + Duration::from_millis(200)))
             .unwrap();
         let second = binary_fingerprint(&binary).unwrap();
