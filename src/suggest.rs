@@ -381,6 +381,7 @@ impl Engine {
             let token_context = {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                generator::memo_epoch().hash(&mut hasher);
                 cwd.hash(&mut hasher);
                 expanded
                     .chars()

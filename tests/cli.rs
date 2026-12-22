@@ -171,6 +171,79 @@ fn complete_restored_generators_and_argument_metadata() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// `npm install` also takes URLs, which can carry credentials, and local
+/// paths. Nothing but a possible package name may reach the registry.
+#[cfg(unix)]
+#[test]
+fn npm_lookup_sends_only_package_names() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_dir("npm-private");
+    let bin = home.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = home.join("requests");
+    let curl = bin.join("curl");
+    std::fs::write(
+        &curl,
+        format!(
+            "#!/bin/sh\nfor arg do printf '%s\\n' \"$arg\"; done >> '{}'\necho '[]'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let typed = |word: &str| {
+        let line = format!("npm install {word}");
+        let output = isolated_cmd(&home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .args(["complete", "--cwd", home.to_str().unwrap(), &line])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    for word in [
+        "git+https://s3cr3t@example.com/repo",
+        "git+https://user:s3cr3t",
+        "https://example.com/s3cr3t.tgz",
+        "./s3cr3t",
+        "s3cr3t/repo",
+        "left-pad@https://s3cr3t@example.com/x",
+    ] {
+        typed(word);
+    }
+    let sent = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!sent.contains("s3cr3t"), "{sent}");
+    typed("left-pa");
+    let sent = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(sent.contains("q=left-pa"), "{sent}");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// While a wrapped zsh starts, ZDOTDIR names our generated directory. The rc
+/// file to edit is still the user's.
+#[test]
+fn init_install_rc_never_edits_the_zsh_wrapper_directory() {
+    let home = temp_dir("init-zsh-wrapped");
+    let user = home.join("zsh-config");
+    std::fs::create_dir(&user).unwrap();
+    let run = |user_zdotdir: Option<&Path>| {
+        let mut cmd = isolated_cmd(&home);
+        cmd.env("ZDOTDIR", home.join(".inshellisense/zsh-dotdir"))
+            .args(["init", "zsh", "--install-rc"]);
+        if let Some(dir) = user_zdotdir {
+            cmd.env("USER_ZDOTDIR", dir);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run(Some(&user));
+    let zshrc = std::fs::read_to_string(user.join(".zshrc")).unwrap();
+    assert!(zshrc.contains("init/zsh/init.zsh"));
+    run(None);
+    let zshrc = std::fs::read_to_string(home.join(".zshrc")).unwrap();
+    assert!(zshrc.contains("init/zsh/init.zsh"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn init_install_rc_targets_requested_shell() {
     let home = temp_dir("init-zsh");

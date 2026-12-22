@@ -851,6 +851,7 @@ pub fn run_wrapped(
                     .iter()
                     .any(|(_, e)| matches!(e, ansi::IsEvent::PromptStart));
                 if prompt_started {
+                    crate::generator::invalidate_token_memo();
                     // Reading and parsing the history file ran right here on
                     // the event loop at every prompt after a command (#231).
                     reload_history_in_background(
@@ -1809,24 +1810,24 @@ fn replacement_tail(
     partial: &Partial,
     shell: Option<Shell>,
 ) -> Replacement {
+    // Text that came from a directory, a tool or a registry is data, not shell
+    // syntax. A git ref may legally contain `;`, `|`, `$`, `(` or a backtick,
+    // and a `package.json` script name or an npm dist-tag anything at all:
+    // unquoted, they become separators or substitutions when the line runs.
+    // Only a spec's own `insert_value` is shell text with a caret marker.
+    let is_data = suggestion.external
+        || matches!(
+            suggestion.suggestion_type,
+            SuggestionType::File | SuggestionType::Folder
+        );
     let (target, cursor_left, had_marker) = match suggestion.insert_value.as_deref() {
-        Some(raw) => split_cursor_marker(&strip_control_chars(raw)),
-        None => {
-            let name = strip_control_chars(&suggestion.name);
-            // A git ref may legally contain `;`, `|`, `$`, `(` or a
-            // backtick, and a `package.json` script name anything at all:
-            // unquoted, they become separators or substitutions when the
-            // line runs.
-            let quote = (suggestion.external
-                || matches!(
-                    suggestion.suggestion_type,
-                    SuggestionType::File | SuggestionType::Folder
-                ))
-                && needs_quoting(&name);
-            let rendered = if quote {
-                quote_for_shell(&name, shell)
+        Some(raw) if !is_data => split_cursor_marker(&strip_control_chars(raw)),
+        value => {
+            let text = strip_control_chars(value.unwrap_or(&suggestion.name));
+            let rendered = if is_data && needs_quoting(&text) {
+                quote_for_shell(&text, shell)
             } else {
-                name
+                text
             };
             (rendered, 0, false)
         }
@@ -3224,6 +3225,25 @@ mod tests {
         // insertValue "status --short" starts with "sta", so the typed text
         // is a prefix and only the tail is written.
         assert_eq!(accept(&s, "git sta").tail, "tus --short");
+    }
+
+    /// An npm dist-tag is whatever the registry says. As an `insert_value` it
+    /// used to skip the quoting its name would have got.
+    #[test]
+    fn external_insert_value_is_quoted_and_never_a_caret_marker() {
+        let tag = |tag: &str| Suggestion {
+            name: tag.into(),
+            insert_value: Some(format!("pkg@{tag}")),
+            external: true,
+            ..Default::default()
+        };
+        assert_eq!(accept(&tag("latest"), "npm i pkg@la").tail, "test");
+        let hostile = accept(&tag("x;id"), "npm i pkg@");
+        let inserted = |r: &Replacement| r.tail.trim_start_matches(char::is_control).to_string();
+        assert_eq!(inserted(&hostile), "'pkg@x;id'");
+        let marker = accept(&tag("{cursor}"), "npm i pkg@");
+        assert_eq!(inserted(&marker), "'pkg@{cursor}'");
+        assert!(!marker.had_marker);
     }
 
     #[test]

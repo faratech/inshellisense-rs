@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `npm install <word>` completion sends a word to the npm registry services only
+  if it can be a package name. URLs, which may carry credentials
+  (`git+https://TOKEN@host/repo`), and local paths were sent as typed.
+- Values from a registry, tool or directory are quoted when accepted even if
+  they carry a separate insert text. An npm dist-tag was inserted as is.
+
+### Fixed
+- Re-sourcing `~/.bashrc` or `~/.zshrc` no longer ends completions for the
+  session.
+- Generator output is not reused across commands: after `git checkout -b new`,
+  `git checkout ` offers `new` straight away.
+- Listings of `/proc` and of re-pointed symlinks are no longer stale.
+- A wrapped zsh ends up with the user's `ZDOTDIR`, and
+  `is init zsh --install-rc` never edits our generated `.zshrc`.
+- bash: `PROMPT_COMMAND` elements after an empty first one run, each sees the
+  exit status of the last command, and a user's `cmd` variable is left alone.
+
 ## [0.1.0] - 2026-12-10
 
 First 0.1 release: the 0.0.10 audit fixes plus a dependency refresh.
