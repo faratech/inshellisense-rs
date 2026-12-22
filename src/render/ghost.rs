@@ -6,11 +6,13 @@
 
 use crate::ansi;
 use std::io::{self, Write};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Default)]
 pub struct GhostRenderer {
     last: Option<String>,
+    /// Columns before a right-hand prompt, if there is one on this row.
+    room: Option<usize>,
 }
 
 /// Cut `tail` to at most `max_cells` display columns.
@@ -20,20 +22,25 @@ pub struct GhostRenderer {
 /// on the last row scrolls the terminal, moving the prompt out from under the
 /// tracker's anchor. Truncating keeps the ghost on one row.
 fn fit_to_width(tail: &str, max_cells: usize) -> &str {
-    let mut used = 0;
-    for (idx, ch) in tail.char_indices() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > max_cells {
-            return &tail[..idx];
-        }
-        used += w;
-    }
-    tail
+    super::fit(tail, max_cells, widest)
+}
+
+/// Terminals disagree on joined and restyled emoji: some draw the sequence as
+/// one, some each part of it. Count the wider of the two, since running over
+/// the edge is what must not happen.
+fn widest(text: &str) -> usize {
+    let parts = text.chars().filter_map(UnicodeWidthChar::width).sum();
+    UnicodeWidthStr::width(text).max(parts)
 }
 
 impl GhostRenderer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// See `Renderer::set_ghost_room`.
+    pub fn set_room(&mut self, room: Option<usize>) {
+        self.room = room;
     }
 
     /// `max_cells` is the number of columns left on the cursor's row.
@@ -48,6 +55,7 @@ impl GhostRenderer {
         // as zero width, so an escape sequence would survive truncation and
         // reach the terminal.
         let tail = tail.map(super::printable);
+        let max_cells = self.room.unwrap_or(max_cells).min(max_cells);
         let new = tail
             .as_deref()
             .map(|s| fit_to_width(s, max_cells))
@@ -56,14 +64,28 @@ impl GhostRenderer {
         if new == self.last {
             return Ok(());
         }
-        self.last = new.clone();
         out.write_all(ansi::save_cursor().as_bytes())?;
-        out.write_all(ansi::ERASE_LINE_RIGHT.as_bytes())?;
+        self.erase(out)?;
         if let Some(tail) = new.as_deref() {
             out.write_all(format!("{}{}{}", ansi::GREY_FG, tail, ansi::RESET).as_bytes())?;
         }
         out.write_all(ansi::restore_cursor().as_bytes())?;
+        self.last = new;
         out.flush()?;
+        Ok(())
+    }
+
+    /// Erase the last ghost, leaving the cursor where it was.
+    fn erase(&self, out: &mut impl Write) -> io::Result<()> {
+        if self.room.is_none() {
+            return out.write_all(ansi::ERASE_LINE_RIGHT.as_bytes());
+        }
+        // Erasing to the end of the line would take the right-hand prompt
+        // with it, and the shell does not know to draw it again.
+        let cells = self.last.as_deref().map_or(0, widest);
+        if cells > 0 {
+            write!(out, "{}\x1b[{cells}D", " ".repeat(cells))?;
+        }
         Ok(())
     }
 
@@ -71,10 +93,10 @@ impl GhostRenderer {
         if self.last.is_none() {
             return Ok(());
         }
-        self.last = None;
         out.write_all(ansi::save_cursor().as_bytes())?;
-        out.write_all(ansi::ERASE_LINE_RIGHT.as_bytes())?;
+        self.erase(out)?;
         out.write_all(ansi::restore_cursor().as_bytes())?;
+        self.last = None;
         out.flush()?;
         Ok(())
     }
@@ -159,5 +181,46 @@ mod tests {
         assert!(text.contains("eck"));
         assert!(!text.contains("eckout"));
         assert!(ghost.is_visible());
+    }
+
+    /// #197: an emoji with a variation selector is drawn two cells wide, a
+    /// joined one possibly as wide as all its parts.
+    #[test]
+    fn emoji_sequences_never_run_over_the_edge() {
+        assert_eq!(fit_to_width("❤\u{fe0f}xyzabc", 2), "❤\u{fe0f}");
+        assert_eq!(fit_to_width("❤\u{fe0f}xyzabc", 1), "");
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        assert_eq!(fit_to_width(family, 4), "");
+        assert_eq!(fit_to_width(family, 8), family);
+    }
+
+    /// #261: neither drawing nor erasing touches a right-hand prompt.
+    #[test]
+    fn right_hand_prompt_survives_the_ghost() {
+        let mut screen = vt100::Parser::new(3, 30, 0);
+        screen.process(b"$ git ch\x1b[21Gmain 12:3\x1b[9G");
+        let row = |screen: &vt100::Parser| screen.screen().rows(0, 30).next().unwrap();
+        let mut ghost = GhostRenderer::new();
+        for (tail, shown) in [
+            (Some("eckout"), "$ git checkout      main 12:3"),
+            (
+                Some("erry-pick --continue"),
+                "$ git cherry-pick - main 12:3",
+            ),
+            (Some("eck"), "$ git check         main 12:3"),
+            (None, "$ git ch            main 12:3"),
+        ] {
+            let mut out = Vec::new();
+            ghost.set_room(Some(11));
+            ghost.draw(&mut out, tail, 22).unwrap();
+            screen.process(&out);
+            assert_eq!(row(&screen), shown);
+            assert_eq!(screen.screen().cursor_position(), (0, 8));
+        }
+        let mut out = Vec::new();
+        ghost.draw(&mut out, Some("eckout"), 22).unwrap();
+        ghost.clear(&mut out).unwrap();
+        screen.process(&out);
+        assert_eq!(row(&screen), "$ git ch            main 12:3");
     }
 }

@@ -169,6 +169,17 @@ pub struct PopupRenderer {
     /// Erasing alone wiped earlier output whenever the popup sat above the
     /// prompt (#211).
     underlay: Vec<Vec<u8>>,
+    needs_underlay: bool,
+    /// The cells the visible popup covers.
+    footprint: Option<Footprint>,
+}
+
+#[derive(PartialEq)]
+struct Footprint {
+    suggestion_rows: usize,
+    description_rows: usize,
+    direction: Direction,
+    layout: Layout,
 }
 
 impl PopupRenderer {
@@ -196,6 +207,8 @@ impl PopupRenderer {
             last_gap_rows: 0,
             last_signature: None,
             underlay: Vec::new(),
+            needs_underlay: false,
+            footprint: None,
         }
     }
 
@@ -397,25 +410,6 @@ impl PopupRenderer {
         let (padding, swap_description) =
             calculate_padding(cursor_col, term_cols, side_width, panel_width);
 
-        let suggestion_box = if visible.is_empty() {
-            Vec::new()
-        } else {
-            render_suggestion_box(
-                visible,
-                active_in_page,
-                self.icons,
-                panel_width,
-                self.border_style,
-                &self.active_bg,
-            )
-        };
-        let description_box = render_description_box(
-            active_desc,
-            self.border_style,
-            description_width,
-            description_height,
-        );
-
         // Signature hash: skip redraw when nothing visible has changed.
         // Uses a u64 hash instead of formatting a 300-byte String to
         // avoid per-draw allocations. Every input that decides the emitted
@@ -446,6 +440,30 @@ impl PopupRenderer {
         if Some(sig) == self.last_signature && self.last_direction == direction {
             return Ok(());
         }
+        let suggestion_box = if visible.is_empty() {
+            Vec::new()
+        } else {
+            render_suggestion_box(
+                visible,
+                active_in_page,
+                self.icons,
+                panel_width,
+                self.border_style,
+                &self.active_bg,
+            )
+        };
+        let description_box = render_description_box(
+            active_desc,
+            self.border_style,
+            description_width,
+            description_height,
+        );
+        let footprint = Footprint {
+            suggestion_rows: suggestion_box.len(),
+            description_rows: description_box.len(),
+            direction,
+            layout,
+        };
         let rows: Vec<_> = if stacked {
             suggestion_box
                 .into_iter()
@@ -483,7 +501,12 @@ impl PopupRenderer {
                 })
                 .collect()
         };
-        self.clear(out)?;
+        // Moving the selection covers the same cells again, so what is there
+        // can be drawn over instead of erased first (#277).
+        if self.footprint.as_ref() != Some(&footprint) {
+            self.clear(out)?;
+            self.needs_underlay = true;
+        }
 
         // Upstream uses SCO save/restore (`\x1b[s` / `\x1b[u`) rather
         // than DECSC/DECRC (`\x1b7` / `\x1b8`). Some terminals only
@@ -532,6 +555,7 @@ impl PopupRenderer {
         self.last_direction = direction;
         self.last_gap_rows = gap_rows;
         self.last_signature = Some(sig);
+        self.footprint = Some(footprint);
         Ok(())
     }
 
@@ -580,6 +604,7 @@ impl PopupRenderer {
         out.flush()?;
         self.last_drawn_rows = 0;
         self.last_signature = None;
+        self.footprint = None;
         Ok(())
     }
 
@@ -600,6 +625,12 @@ impl PopupRenderer {
     /// Record what lies under the drawn rows, one entry per covered row.
     pub fn set_underlay(&mut self, rows: Vec<Vec<u8>>) {
         self.underlay = rows;
+        self.needs_underlay = false;
+    }
+
+    /// Was the popup drawn somewhere new since the underlay was recorded?
+    pub fn needs_underlay(&self) -> bool {
+        self.needs_underlay
     }
 
     pub fn is_visible(&self) -> bool {
@@ -746,7 +777,7 @@ fn render_description_box(
 
 /// The layout inputs that decide how a popup's rows are emitted, alongside
 /// the visible names and the active row.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Layout {
     padding: usize,
     swap_description: bool,
@@ -877,48 +908,19 @@ fn truncate_or_pad_wc(s: &str, width: usize) -> String {
         }
         return out;
     }
-    // Walk chars until we exceed (width - 1) cells, then append '…'.
-    let mut acc = String::new();
-    let mut acc_w = 0;
-    for ch in s.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if acc_w + cw > width.saturating_sub(1) {
-            break;
-        }
-        acc.push(ch);
-        acc_w += cw;
-    }
+    let mut acc = super::fit(s, width.saturating_sub(1), UnicodeWidthStr::width).to_string();
     acc.push('…');
-    acc_w += 1;
-    for _ in 0..(width.saturating_sub(acc_w)) {
-        acc.push(' ');
-    }
-    acc
+    pad_right_wc(&acc, width)
 }
 
 fn pad_right_wc(s: &str, width: usize) -> String {
-    let current = UnicodeWidthStr::width(s);
-    if current > width {
-        let mut acc = String::new();
-        let mut acc_w = 0;
-        for ch in s.chars() {
-            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if acc_w + cw > width {
-                break;
-            }
-            acc.push(ch);
-            acc_w += cw;
-        }
-        while acc_w < width {
-            acc.push(' ');
-            acc_w += 1;
-        }
-        return acc;
-    }
-    let mut out = s.to_string();
-    for _ in 0..(width - current) {
-        out.push(' ');
-    }
+    let mut out = if UnicodeWidthStr::width(s) > width {
+        super::fit(s, width, UnicodeWidthStr::width).to_string()
+    } else {
+        s.to_string()
+    };
+    let missing = width.saturating_sub(UnicodeWidthStr::width(out.as_str()));
+    out.extend(std::iter::repeat_n(' ', missing));
     out
 }
 
@@ -945,12 +947,12 @@ fn wrapped_rows(text: &str, width: usize, limit: usize) -> Vec<String> {
             cells += word_cells;
             continue;
         }
-        for ch in word.chars() {
-            let char_cells = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            let (ch, char_cells) = if char_cells > width {
-                ('…', 1)
+        for cluster in super::clusters(word) {
+            let char_cells = UnicodeWidthStr::width(cluster);
+            let (cluster, char_cells) = if char_cells > width {
+                ("…", 1)
             } else {
-                (ch, char_cells)
+                (cluster, char_cells)
             };
             if cells + char_cells > width {
                 rows.push(std::mem::take(&mut line));
@@ -959,7 +961,7 @@ fn wrapped_rows(text: &str, width: usize, limit: usize) -> Vec<String> {
                 }
                 cells = 0;
             }
-            line.push(ch);
+            line.push_str(cluster);
             cells += char_cells;
         }
     }
@@ -1746,5 +1748,33 @@ mod tests {
             out.len() > after_first,
             "a terminal resize was treated as an unchanged popup"
         );
+    }
+
+    /// #277: moving the selection draws over the popup instead of blanking it
+    /// first, and nothing at all is written when nothing has changed.
+    #[test]
+    fn moving_the_selection_does_not_erase_the_popup() {
+        let suggestions: Vec<_> = ["add", "branch", "checkout"]
+            .map(|name| mk(name, "", SuggestionType::Subcommand))
+            .into();
+        let mut popup = PopupRenderer::new(5, IconSet::Emoji);
+        let draw = |popup: &mut PopupRenderer, cursor: usize, col: u16| {
+            let mut out = Vec::new();
+            popup
+                .draw_full(&mut out, &suggestions, cursor, Direction::Below, col, 80)
+                .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(!draw(&mut popup, 0, 4).is_empty());
+        assert!(popup.needs_underlay());
+        popup.set_underlay(vec![b"covered".to_vec(); 5]);
+        assert_eq!(draw(&mut popup, 0, 4), "");
+        let moved = draw(&mut popup, 1, 4);
+        assert!(!moved.is_empty() && !moved.contains("\x1b[2K"), "{moved:?}");
+        assert!(!popup.needs_underlay(), "it still covers the same cells");
+        // Anywhere else, what it covered is put back.
+        let elsewhere = draw(&mut popup, 1, 9);
+        assert!(elsewhere.contains("covered"), "{elsewhere:?}");
+        assert!(popup.needs_underlay());
     }
 }

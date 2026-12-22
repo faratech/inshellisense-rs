@@ -27,6 +27,9 @@ pub struct UnixPty {
     /// waits here and is flushed from `poll` when the PTY is writable again.
     /// Dropping it lost most of a large paste to a slow reader (#158).
     pending_input: std::cell::RefCell<std::collections::VecDeque<u8>>,
+    /// Nothing had the PTY open at the last look. `poll(2)` then reports the
+    /// master ready every time it is asked, so the next wait leaves it out.
+    hung_up: std::cell::Cell<bool>,
     /// Read end of the self-pipe `poll` watches; `waker` holds the write end.
     wake_read: OwnedFd,
     waker: Waker,
@@ -139,6 +142,47 @@ fn write_available(fd: libc::c_int, data: &[u8]) -> (usize, bool) {
     (offset, true)
 }
 
+/// Write to the outer terminal, waiting for as long as it takes.
+///
+/// Its description is shared with every other program on it, any of which can
+/// have left it non-blocking.
+pub fn write_terminal(mut data: &[u8]) {
+    loop {
+        let (written, keep_rest) = write_available(libc::STDOUT_FILENO, data);
+        data = &data[written..];
+        if data.is_empty() || !keep_rest {
+            return;
+        }
+        let mut full = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut full, 1, -1) };
+    }
+}
+
+/// The settings of the terminal this session runs in, for the shell's own.
+///
+/// The defaults `forkpty` picks lack `IUTF8`, without which Backspace in a
+/// program like `cat` removes one byte of a character (#270). The modes a line
+/// editor or a crashed program may have left changed are set to normal.
+fn outer_termios() -> Option<libc::termios> {
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut termios) } != 0 {
+        return None;
+    }
+    termios.c_iflag |= libc::ICRNL;
+    termios.c_iflag &= !(libc::INLCR | libc::IGNCR);
+    termios.c_oflag |= libc::OPOST | libc::ONLCR;
+    termios.c_lflag |=
+        libc::ICANON | libc::ISIG | libc::IEXTEN | libc::ECHO | libc::ECHOE | libc::ECHOK;
+    Some(termios)
+}
+
+/// How long to leave a hung-up PTY alone.
+const HUNG_UP_WAIT_MS: i32 = 100;
+
 impl UnixPty {
     /// Push queued input into the PTY until it is empty or the PTY is full.
     fn flush_pending_input(&self) {
@@ -215,11 +259,18 @@ impl UnixPty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let pid =
-            unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null_mut(), &ws) };
+        let mut termios = outer_termios();
+        let termios = termios
+            .as_mut()
+            .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+        let pid = unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), termios, &ws) };
         match pid {
             -1 => Err(format!("forkpty failed: {}", std::io::Error::last_os_error()).into()),
             0 => unsafe {
+                // Rust programs ignore SIGPIPE, and an ignored signal stays
+                // ignored across exec: `while true; do echo; done | head -1`
+                // then never ended in the wrapped shell (#265).
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 libc::execve(c_program.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                 const MSG: &[u8] = b"is: exec of the shell failed\n";
                 libc::write(2, MSG.as_ptr().cast(), MSG.len());
@@ -234,6 +285,9 @@ impl UnixPty {
                 if flags >= 0 {
                     unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) };
                 }
+                // A daemon started by a generator would otherwise keep the
+                // session's terminal open after it has ended (#269).
+                unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) };
                 // Created after the fork, so the shell never sees it.
                 let (wake_read, wake_write) = wake_pipe()?;
                 Ok(Self {
@@ -245,6 +299,7 @@ impl UnixPty {
                     child_pid: pid,
                     stdin_dead: std::cell::Cell::new(false),
                     pending_input: Default::default(),
+                    hung_up: Default::default(),
                 })
             }
         }
@@ -296,7 +351,7 @@ impl PtyHandle for UnixPty {
         }
     }
 
-    fn poll(&self, timeout_ms: i32) -> (bool, bool) {
+    fn poll(&self, mut timeout_ms: i32) -> (bool, bool) {
         // The wake pipe sits before stdin so stdin can be left out of the
         // set by shortening it.
         let mut fds = [
@@ -322,6 +377,13 @@ impl PtyHandle for UnixPty {
         if backlog > 0 {
             fds[0].events |= libc::POLLOUT;
         }
+        // `exec cmd </dev/null >/dev/null 2>&1` closes the PTY while the
+        // shell lives on, and looking at it again at once spins (#271). Its
+        // exit still ends the wait, through SIGCHLD.
+        if self.hung_up.take() {
+            fds[0].fd = -1;
+            timeout_ms = timeout_ms.min(HUNG_UP_WAIT_MS);
+        }
         let nfds = if self.stdin_dead.get() || backlog > INPUT_BACKLOG_LIMIT {
             2
         } else {
@@ -345,6 +407,8 @@ impl PtyHandle for UnixPty {
         if fds[0].revents & libc::POLLOUT != 0 {
             self.flush_pending_input();
         }
+        self.hung_up
+            .set(fds[0].revents & libc::POLLHUP != 0 && fds[0].revents & libc::POLLIN == 0);
         // HUP/ERR/NVAL on stdin mean it will never deliver more input; stop
         // polling it or poll(2) reports it ready every cycle (#61).
         if nfds == 3 && fds[2].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -575,5 +639,50 @@ mod exit_status_tests {
     fn decodes_signal_death() {
         // Killed by SIGKILL (9) → 128 + 9.
         assert_eq!(exit_code_from_status(libc::SIGKILL), 137);
+    }
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::*;
+
+    fn sh(script: &str) -> UnixPty {
+        let sh = crate::platform::find_on_path("sh").unwrap();
+        let argv = [sh.clone(), "-c".into(), script.into()];
+        let pty = UnixPty::spawn(&sh, &argv, &[], 24, 80).unwrap();
+        // The test process's own stdin has no part in this.
+        pty.stdin_dead.set(true);
+        pty
+    }
+
+    /// #269: a daemon started by a generator must not keep the terminal.
+    #[test]
+    fn other_children_do_not_inherit_the_master() {
+        let mut pty = sh("sleep 5");
+        let flags = unsafe { libc::fcntl(pty.master_fd, libc::F_GETFD) };
+        unsafe { libc::kill(pty.child_pid, libc::SIGKILL) };
+        pty.close();
+        pty.try_wait();
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    /// #271: a child that has closed the terminal, but lives on.
+    #[test]
+    fn polling_a_hung_up_terminal_waits() {
+        let mut pty = sh("exec sleep 20 </dev/null >/dev/null 2>&1");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut buf = [0; 64];
+        let started = std::time::Instant::now();
+        let mut polls = 0;
+        while started.elapsed() < std::time::Duration::from_millis(600) {
+            if pty.poll(1000).0 {
+                pty.read_pty(&mut buf);
+            }
+            polls += 1;
+        }
+        unsafe { libc::kill(pty.child_pid, libc::SIGKILL) };
+        pty.close();
+        pty.try_wait();
+        assert!(polls < 30, "{polls} polls in 0.6 s");
     }
 }

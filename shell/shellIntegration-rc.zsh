@@ -5,7 +5,12 @@
 autoload -U add-zsh-hook
 
 __is_prompt_start() {
-	builtin printf '\e]6973;PS\a'
+	# At PS2 the line being edited continues the ones before it.
+	if [[ "${CONTEXT:-}" == cont ]]; then
+		builtin printf '\e]6973;PC\a'
+	else
+		builtin printf '\e]6973;PS\a'
+	fi
 }
 
 __is_prompt_end() {

@@ -503,6 +503,202 @@ fn suggestion_worker_with(
     }
 }
 
+/// Everything one pass of the event loop draws, shown in a single write.
+///
+/// Written piecemeal, an erase reached the screen before the text replacing
+/// it, which flickers over a slow link, and every piece cost a system call
+/// (#276, #277).
+#[derive(Default)]
+struct Frame(Vec<u8>);
+
+/// A burst of output larger than this is shown in several writes.
+const FRAME_LIMIT: usize = 256 * 1024;
+
+impl Frame {
+    fn present(&mut self) {
+        if !self.0.is_empty() {
+            platform::write_terminal(&self.0);
+            self.0.clear();
+        }
+    }
+}
+
+impl Write for Frame {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(bytes);
+        if self.0.len() >= FRAME_LIMIT {
+            self.present();
+        }
+        Ok(bytes.len())
+    }
+
+    /// Renderers flush after each piece; the frame is shown when it is done.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Read what the shell has written so far, up to the size of `buf`. One full
+/// buffer per tick keeps endless output (`yes`) from starving stdin (#114).
+fn read_burst(pty: &dyn PtyHandle, buf: &mut [u8]) -> usize {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = pty.read_pty(&mut buf[filled..]);
+        if n < 1 {
+            break;
+        }
+        filled += n as usize;
+    }
+    filled
+}
+
+/// Does this output stay on the cursor's row and leave the others alone, as
+/// the echo of a typed character does?
+fn is_inline(output: &[u8]) -> bool {
+    let mut rest = output;
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        match byte {
+            0x1b => {
+                let Some(control) = rest.strip_prefix(b"[") else {
+                    return false;
+                };
+                let end = control.iter().position(|b| (0x40..=0x7e).contains(b));
+                match end.map(|end| (control[end], end)) {
+                    Some((b'C' | b'D' | b'G' | b'K' | b'P' | b'X' | b'@' | b'm', end)) => {
+                        rest = &control[end + 1..];
+                    }
+                    _ => return false,
+                }
+            }
+            b'\r' | 0x07 | 0x08 => {}
+            0x7f => return false,
+            _ if byte < b' ' => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// How long a popup stays on screen for a line that has changed since, while
+/// its replacement is being computed. Results usually take a few
+/// milliseconds, and blanking the popup for that long flickers on every key.
+const STALE_POPUP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Cursor position requests (`ESC[6n`) the terminal has yet to answer.
+///
+/// Terminals differ in which rows a height change keeps on screen, so after a
+/// resize the terminal is asked where its cursor is (#263). The shell and its
+/// programs ask as well, and an answer does not say whose it is: answers come
+/// in the order the questions were asked.
+#[derive(Default)]
+struct CursorReports {
+    asked: std::collections::VecDeque<CursorQuestion>,
+}
+
+struct CursorQuestion {
+    at: std::time::Instant,
+    asker: Asker,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Asker {
+    Shell,
+    /// Asked here, with the row the tracker had the cursor on. `None` once a
+    /// later question has made the answer useless.
+    Us(Option<u16>),
+}
+
+const CURSOR_QUESTION: &[u8] = b"\x1b[6n";
+
+impl CursorReports {
+    /// A terminal that has not answered by now is not going to.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn ask(&mut self, out: &mut impl Write, row: u16) {
+        for question in &mut self.asked {
+            if let Asker::Us(row) = &mut question.asker {
+                *row = None;
+            }
+        }
+        self.push(Asker::Us(Some(row)));
+        out.write_all(CURSOR_QUESTION).ok();
+    }
+
+    fn push(&mut self, asker: Asker) {
+        self.asked.push_back(CursorQuestion {
+            at: std::time::Instant::now(),
+            asker,
+        });
+    }
+
+    /// Note the questions in the shell's own output.
+    fn saw_output(&mut self, output: &[u8]) {
+        self.forget_unanswered();
+        let asked = output
+            .windows(CURSOR_QUESTION.len())
+            .filter(|w| *w == CURSOR_QUESTION);
+        for _ in asked {
+            self.push(Asker::Shell);
+        }
+    }
+
+    fn forget_unanswered(&mut self) {
+        self.asked.retain(|q| q.at.elapsed() < Self::PATIENCE);
+    }
+
+    /// Is the tracker's idea of the screen about to be corrected?
+    fn awaiting(&self) -> bool {
+        self.asked.iter().any(|q| {
+            matches!(q.asker, Asker::Us(Some(_)))
+                && q.at.elapsed() < std::time::Duration::from_millis(250)
+        })
+    }
+
+    /// Take the answers to our own questions out of `input`. Returns what is
+    /// left, and by how many rows the terminal's cursor is off, if known.
+    fn take_answers<'a>(&mut self, input: &'a [u8]) -> (std::borrow::Cow<'a, [u8]>, Option<i32>) {
+        self.forget_unanswered();
+        if self.asked.is_empty() {
+            return (input.into(), None);
+        }
+        let mut rest = Vec::with_capacity(input.len());
+        let mut off_by = None;
+        let mut at = 0;
+        while at < input.len() {
+            let answer = cursor_report(&input[at..]);
+            let asker = answer.and_then(|_| self.asked.pop_front()).map(|q| q.asker);
+            match (answer, asker) {
+                (Some((row, len)), Some(Asker::Us(expected))) => {
+                    if let Some(expected) = expected {
+                        off_by = Some(i32::from(row) - i32::from(expected));
+                    }
+                    at += len;
+                }
+                _ => {
+                    rest.push(input[at]);
+                    at += 1;
+                }
+            }
+        }
+        (rest.into(), off_by)
+    }
+}
+
+/// Parse `ESC [ row ; col R` at the front of `input` into the zero-based row
+/// and the length of the sequence.
+fn cursor_report(input: &[u8]) -> Option<(u16, usize)> {
+    let body = input.strip_prefix(b"\x1b[")?;
+    let end = body.iter().position(|b| (0x40..=0x7e).contains(b))?;
+    if body[end] != b'R' {
+        return None;
+    }
+    let (row, col) = std::str::from_utf8(&body[..end]).ok()?.split_once(';')?;
+    col.parse::<u16>().ok()?;
+    let row = row.parse::<u16>().ok()?.checked_sub(1)?;
+    Some((row, 2 + end + 1))
+}
+
 /// The first panic message from a thread other than the event loop's, kept
 /// until the session is over: printing it immediately scribbles over a
 /// raw-mode screen the tracker cannot see.
@@ -598,8 +794,9 @@ pub fn run_wrapped(
     std::panic::set_hook(Box::new(move |info| {
         // Only a panic on the event-loop thread ends the session. Restoring
         // the terminal for a background thread's panic left the loop running
-        // on a cooked terminal (#214).
-        if thread::current().name() == Some("main") {
+        // on a cooked terminal (#214). The same goes for a panic the terminal
+        // tracker recovers from (#262).
+        if thread::current().name() == Some("main") && !crate::term::emulating() {
             platform::disable_raw_mode();
             prev_hook(info);
         } else if let Ok(mut first) = BACKGROUND_PANIC.lock()
@@ -677,8 +874,7 @@ pub fn run_wrapped(
         thread::spawn(move || suggestion_worker(&engine, req_rx, res_tx, waker));
     }
 
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    let mut out = Frame::default();
     let mut tracker = TermTracker::new(rows, cols);
     let mut ansi_scanner = ansi::Scanner::new();
     // Popup / ghost dispatch: CLI --ui flag (ui_override) beats config
@@ -723,8 +919,14 @@ pub fn run_wrapped(
     let mut worker_alive = true;
     let history_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    // Small, so that the terminal is drawing one part while the shell writes
+    // the next: with 16 KiB bulk output took a quarter longer.
     let mut pty_buf = [0u8; 4096];
     let mut stdin_buf = [0u8; 1024];
+    let mut cursor_reports = CursorReports::default();
+    // Resized behind a full-screen program: ask at the next prompt.
+    let mut resync_at_prompt = false;
+    let mut stale_popup_since: Option<std::time::Instant> = None;
 
     // The wrapped shell's exit status is ours to report: `is start` then
     // `exit 42` must exit 42, not 0. The child exiting is the only way out
@@ -748,7 +950,6 @@ pub fn run_wrapped(
                 &mut out,
                 std::time::Duration::from_millis(500),
             );
-            out.flush().ok();
             break code;
         }
 
@@ -762,12 +963,41 @@ pub fn run_wrapped(
             pty.resize(new_rows, new_cols);
             renderer.forget_popup_underlay();
             renderer.clear(&mut out).ok();
+            // Nothing is on screen to accept any more (#268).
+            pending_tail = None;
+            if popup_mode != PopupMode::Dismissed {
+                popup_mode = PopupMode::Hidden;
+            }
+            // ConPTY repaints its screen itself, from the top.
+            if cfg!(unix) {
+                resync_at_prompt = tracker.terminal_app_active();
+                if !resync_at_prompt {
+                    cursor_reports.ask(&mut out, tracker.state().cursor_row);
+                }
+            }
+        }
+
+        // A popup painted for an earlier state of the line is on borrowed
+        // time.
+        let mut timeout = platform::IDLE_POLL_MS;
+        if renderer.popup_visible() && !matches!(popup_mode, PopupMode::Visible { .. }) {
+            let age = stale_popup_since
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed();
+            if age >= STALE_POPUP {
+                renderer.clear(&mut out).ok();
+            } else {
+                timeout = timeout.min((STALE_POPUP - age).as_millis() as i32 + 1);
+            }
+        } else {
+            stale_popup_since = None;
         }
 
         // Block until data arrives on PTY or stdin (0% CPU idle).
         // Threads that change what should be drawn wake this poll; the
         // timeout is only a safety net (#226).
-        let (pty_ready, stdin_ready) = pty.poll(platform::IDLE_POLL_MS);
+        out.present();
+        let (pty_ready, stdin_ready) = pty.poll(timeout);
 
         // The registry loads on a background thread. Without this check a user
         // who finished typing before the load completed saw no suggestion at
@@ -822,28 +1052,17 @@ pub fn run_wrapped(
 
         // Read PTY output if ready.
         if pty_ready {
-            // Bounded drain (#114): continuous output (`yes`) keeps the
-            // PTY always-ready, and an unbounded loop here never returns
-            // to the outer poll — stdin (Ctrl-C included) starves. The
-            // outer loop re-polls immediately, so capping chunks per
-            // tick costs no throughput.
-            let mut chunks: u32 = 0;
-            loop {
-                chunks += 1;
-                if chunks > 128 {
-                    break;
+            let n = read_burst(&pty, &mut pty_buf);
+            if n > 0 {
+                let (clean, osc_events) = ansi_scanner.scan_ordered(&pty_buf[..n]);
+                // With nothing drawn there is nothing to take off the screen
+                // first. The terminal can then work on this output while the
+                // tracker does.
+                let drawn = renderer.popup_visible() || renderer.ghost_visible();
+                if !drawn {
+                    out.write_all(&clean).ok();
+                    out.present();
                 }
-                let n = pty.read_pty(&mut pty_buf);
-                if n < 1 {
-                    break;
-                }
-                let bytes = &pty_buf[..n as usize];
-                let (clean, osc_events) = ansi_scanner.scan_ordered(bytes);
-                if !clean.is_empty() {
-                    renderer.clear(&mut out).ok();
-                }
-                out.write_all(&clean).ok();
-                out.flush().ok();
                 // A new prompt means the previous command may have been
                 // appended to the shell's history file. Reload it so ghost
                 // text can suggest what the user just ran.
@@ -861,8 +1080,26 @@ pub fn run_wrapped(
                         history::load_for,
                     );
                 }
+                let line_started = prompt_started
+                    || osc_events
+                        .iter()
+                        .any(|(_, e)| matches!(e, ansi::IsEvent::Continuation));
                 let was_terminal_app_active = tracker.terminal_app_active();
+                let place =
+                    |tracker: &TermTracker| (tracker.state().cursor_row, tracker.popup_region());
+                let place_before = place(&tracker);
                 tracker.feed_ordered(&clean, &osc_events);
+                if drawn && !clean.is_empty() {
+                    // The echo of a key leaves the popup where it is, to be
+                    // replaced in one go once there is something new to show.
+                    if !line_started && place(&tracker) == place_before && is_inline(&clean) {
+                        renderer.clear_ghost(&mut out).ok();
+                    } else {
+                        renderer.clear(&mut out).ok();
+                    }
+                    out.write_all(&clean).ok();
+                }
+                cursor_reports.saw_output(&clean);
                 let entered_terminal_app =
                     !was_terminal_app_active && tracker.terminal_app_active();
                 if entered_terminal_app {
@@ -870,7 +1107,7 @@ pub fn run_wrapped(
                     requests.awaiting_echo = false;
                     requests.echo_from = None;
                 }
-                if prompt_started || entered_terminal_app {
+                if line_started || entered_terminal_app {
                     ranked.clear();
                     ranked_typed.clear();
                     history_tail = None;
@@ -879,30 +1116,37 @@ pub fn run_wrapped(
                     popup_mode = PopupMode::Hidden;
                     stdin_framer.end_paste();
                     last_stdin_was_history = false;
+                    // Text typed ahead can arrive together with the prompt,
+                    // so an empty command may never be seen (#267).
+                    submitting = false;
                 }
-                requests.observe(&tracker, prompt_started, clean.contains(&ansi::BEL));
+                if prompt_started && resync_at_prompt && !tracker.terminal_app_active() {
+                    resync_at_prompt = false;
+                    cursor_reports.ask(&mut out, tracker.state().cursor_row);
+                }
+                requests.observe(&tracker, line_started, clean.contains(&ansi::BEL));
                 pending_tail = None;
                 tick.made_progress = true;
-                // Check if more data without blocking.
-                let (more, _) = pty.poll(0);
-                if !more {
-                    break;
-                }
             }
         }
 
         // Read stdin if ready.
         if stdin_ready {
-            let n = pty.read_stdin(&mut stdin_buf);
+            let n = pty.read_stdin(&mut stdin_buf).max(0) as usize;
+            let (input, off_by) = cursor_reports.take_answers(&stdin_buf[..n]);
             if tracker.terminal_app_active() {
                 let held = stdin_framer.take_pending();
                 if !held.is_empty() {
                     pty.pty_write(&held);
                 }
-                if n > 0 {
-                    pty.pty_write(&stdin_buf[..n as usize]);
+                if !input.is_empty() {
+                    pty.pty_write(&input);
                 }
                 continue;
+            }
+            if let Some(rows) = off_by {
+                tracker.shift_rows(rows);
+                tick.made_progress = true;
             }
             // Fallback for ConPTY: OSC 6973 markers are stripped, so the
             // prompt anchor is never set via events. Infer it from the cursor
@@ -912,15 +1156,15 @@ pub fn run_wrapped(
             // one of those latched a stale position that could never be reset.
             // Never in a session whose markers work: there a missing anchor
             // means a foreground program is reading the terminal (#213).
-            if n > 0 && tracker.wants_fallback_anchor() {
+            if !input.is_empty() && tracker.wants_fallback_anchor() {
                 tracker.set_fallback_anchor();
             }
-            if n > 0 {
+            if !input.is_empty() {
                 // One `read` can carry several keys, and a key or a paste
                 // marker can straddle two reads (#159). The framer
                 // reassembles them and keeps a paste together as one run.
-                let filled = n as usize == stdin_buf.len();
-                for unit in stdin_framer.push(&stdin_buf[..n as usize], filled) {
+                let filled = n == stdin_buf.len();
+                for unit in stdin_framer.push(&input, filled) {
                     let bytes = match &unit {
                         StdinUnit::Key(key) => key.as_slice(),
                         // Bracketed paste: forward verbatim in one write — no
@@ -937,6 +1181,7 @@ pub fn run_wrapped(
                             argument_hint = None;
                             popup_mode = PopupMode::Hidden;
                             requests.forwarded(&tracker, run, false);
+                            tracker.note_input(run);
                             continue;
                         }
                     };
@@ -981,6 +1226,7 @@ pub fn run_wrapped(
                                 && bytes[0].is_ascii_control()
                                 && !matches!(bytes[0], b'\r' | b'\n' | 0x03));
                         requests.forwarded(&tracker, forwarded, allow_bell);
+                        tracker.note_input(forwarded);
                     }
                 }
                 // A modeled no-op (End at EOL, or an empty paste) may never
@@ -994,9 +1240,8 @@ pub fn run_wrapped(
         if tick.made_progress && !tracker.terminal_app_active() {
             let state = tracker.state().clone();
             let cwd = tracker.cwd().to_string();
-            if requests.awaiting_echo || stdin_framer.in_paste() {
+            if requests.awaiting_echo || stdin_framer.in_paste() || cursor_reports.awaiting() {
                 last_cmd_signature = state.command.clone();
-                out.flush().ok();
                 continue;
             }
 
@@ -1019,8 +1264,12 @@ pub fn run_wrapped(
                     // nothing is drawn this tick.
                     renderer.clear(&mut out).ok();
                 }
-            } else if state.command.is_empty() {
+            } else if state.command.is_empty() || !tracker.cursor_in_command() {
+                // The line can come back unchanged, as when a widget moves the
+                // cursor away for a moment: it is then completed afresh.
+                requests.invalidate();
                 ranked.clear();
+                ranked_typed.clear();
                 pending_tail = None;
                 popup_mode = PopupMode::Hidden;
                 renderer.clear(&mut out).ok();
@@ -1062,6 +1311,14 @@ pub fn run_wrapped(
                     continue;
                 }
 
+                // A word that began on an earlier line of a continued command
+                // cannot be rewritten from here.
+                if ranked_partial.consumed > state.cursor_offset {
+                    ranked.clear();
+                    history_tail = None;
+                    argument_hint = None;
+                }
+
                 // Ghost text is only SAFE to draw when the cursor is at
                 // the very end of the command line. If the user has
                 // arrow-keyed into the middle of their text, writing
@@ -1069,15 +1326,14 @@ pub fn run_wrapped(
                 // overwrite their typed characters. Pop-ups are still
                 // safe (they draw on a separate line below/above), but
                 // ghost must be suppressed.
-                let cursor_at_end = tracker.cursor_at_command_end();
-
+                let dismissed = popup_mode == PopupMode::Dismissed;
                 let active_cursor = match popup_mode {
                     PopupMode::Visible { cursor } if !ranked.is_empty() => {
                         cursor.min(ranked.len() - 1)
                     }
                     _ => 0,
                 };
-                let ghost = if has_ghost && cursor_at_end {
+                pending_tail = if has_ghost && !dismissed && tracker.cursor_at_command_end() {
                     ranked
                         .get(active_cursor)
                         .and_then(|s| suggestion_ghost(s, typed, &ranked_partial, Some(shell)))
@@ -1085,13 +1341,10 @@ pub fn run_wrapped(
                 } else {
                     None
                 };
-                let tail = ghost.as_ref().map(|g| g.display.clone());
-                pending_tail = ghost;
+                let tail = pending_tail.as_ref().map(|ghost| ghost.display.as_str());
+                renderer.set_ghost_room(tracker.room_before_right_prompt());
 
-                if has_popup
-                    && popup_mode != PopupMode::Dismissed
-                    && (!ranked.is_empty() || argument_hint.is_some())
-                {
+                if has_popup && !dismissed && (!ranked.is_empty() || argument_hint.is_some()) {
                     let desired_rows =
                         crate::render::popup::PopupRenderer::desired_rows(&cfg, tracker.cols());
                     let (popup_direction, available_rows, gap_rows) =
@@ -1101,7 +1354,7 @@ pub fn run_wrapped(
                     renderer
                         .draw_popup_with_hint(
                             &mut out,
-                            tail.as_deref(),
+                            tail,
                             &ranked,
                             argument_hint.as_deref(),
                             active_cursor,
@@ -1124,16 +1377,20 @@ pub fn run_wrapped(
                     } else {
                         PopupMode::Hidden
                     };
-                } else if has_popup && ranked.is_empty() {
-                    popup_mode = PopupMode::Hidden;
-                    renderer.clear(&mut out).ok();
-                } else if !has_popup {
-                    // Pure Ghost mode.
+                } else {
+                    // No popup. A line found only in the history still has
+                    // its ghost, which used to be accepted without ever being
+                    // shown (#259).
+                    if !dismissed {
+                        popup_mode = PopupMode::Hidden;
+                    }
                     let ghost_cells =
                         tracker.cols().saturating_sub(tracker.state().cursor_col) as usize;
-                    renderer
-                        .draw(&mut out, tail.as_deref(), &ranked, ghost_cells)
-                        .ok();
+                    renderer.draw(&mut out, tail, &[], ghost_cells).ok();
+                }
+                // Only what is on screen can be accepted.
+                if !renderer.ghost_visible() {
+                    pending_tail = None;
                 }
 
                 last_cmd_signature = state.command.clone();
@@ -1149,8 +1406,7 @@ pub fn run_wrapped(
     // This is how upstream inshellisense ensures the parent terminal
     // recovers cleanly regardless of what ConPTY did to the state.
     out.write_all(b"\x1bc").ok();
-    out.flush().ok();
-    drop(out);
+    out.present();
     platform::disable_raw_mode();
     #[cfg(unix)]
     pty.close();
@@ -1344,8 +1600,9 @@ fn handle_stdin(
             renderer.clear(out).ok();
             // A `{cursor}` suggestion places the caret inside the
             // inserted text, so no separating space belongs after it.
-            let wants_space =
-                !repl.had_marker && !matches!(selected.suggestion_type, SuggestionType::Folder);
+            let wants_space = !repl.had_marker
+                && !repl.takes_value
+                && !matches!(selected.suggestion_type, SuggestionType::Folder);
             let caret = repl.caret_move();
             let mut insert = repl.tail.into_bytes();
             if wants_space {
@@ -1364,27 +1621,19 @@ fn handle_stdin(
         if bindings.dismiss_suggestions.matches(bytes) {
             renderer.clear(out).ok();
             *popup_mode = PopupMode::Dismissed;
-            // Don't return — forward the key to the shell
-            // (upstream returns false here).
+            *pending_tail = None;
+            // The key has done its job, as upstream has it. Escape is also
+            // readline's Meta prefix: forwarded, it turned the `d` typed next
+            // into Alt-d, which deletes a word (#260).
+            return InputEffect::UiOnly;
         }
-        // Return/Ctrl-C: clear and forward (upstream:
-        // suggestionManager.ts:203-205).
-        else if bytes.iter().any(|&b| b == b'\r' || b == 0x03) {
-            renderer.clear(out).ok();
-            *popup_mode = PopupMode::Hidden;
-            // Fall through to forward path.
-        }
-        // Anything else: close popup, fall through.
-        else {
-            renderer.clear(out).ok();
-            *popup_mode = PopupMode::Hidden;
-        }
+        // Any other key closes the popup.
+        *popup_mode = PopupMode::Hidden;
     }
-    // Default forward path.
-    if is_cursor_navigation(bytes) {
-        if renderer.ghost_visible() {
-            renderer.clear_ghost(out).ok();
-        }
+    // Default forward path. After an ordinary edit new suggestions follow at
+    // once; the popup stays up until they replace it (see `STALE_POPUP`).
+    if is_plain_edit(bytes) {
+        renderer.clear_ghost(out).ok();
     } else {
         renderer.clear(out).ok();
     }
@@ -1411,10 +1660,17 @@ const GHOST_ACCEPT_KEYS: &[&[u8]] = &[
     b"\x1b[C", b"\x1bOC", b"\x1b[F", b"\x1bOF", b"\x1b[4~", b"\x05",
 ];
 
+/// A typed character, or Backspace.
+fn is_plain_edit(key: &[u8]) -> bool {
+    match key {
+        [0x08 | 0x7f] => true,
+        [first, ..] => *first >= b' ',
+        [] => false,
+    }
+}
+
 /// Is this stdin chunk a pure cursor-navigation key that doesn't
-/// modify the command text? These keys should NOT trigger a clear of
-/// the ghost renderer because clearing emits `\x1b[K` (erase line
-/// right) which wipes any typed characters ahead of the cursor.
+/// modify the command text?
 fn is_cursor_navigation(bytes: &[u8]) -> bool {
     matches!(
         bytes,
@@ -1642,6 +1898,8 @@ struct Replacement {
     cursor_left: usize,
     /// The suggestion carried a `{cursor}`, so no trailing space is appended.
     had_marker: bool,
+    /// The text ends in `=`: its value follows without a space (#194).
+    takes_value: bool,
 }
 
 impl Replacement {
@@ -1681,7 +1939,8 @@ fn needs_quoting(s: &str) -> bool {
         ' ', '\t', '"', '\'', '\\', '$', '`', '|', '&', ';', '<', '>', '(', ')', '*', '?', '[',
         ']', '{', '}', '!', '#', '~',
     ];
-    s.chars().any(|c| SPECIAL.contains(&c))
+    // zsh replaces a word starting with `=` by the path of that command.
+    s.starts_with('=') || s.chars().any(|c| SPECIAL.contains(&c))
 }
 
 /// Wrap a filesystem name or generator value in the quoting syntax of the
@@ -1775,7 +2034,7 @@ fn suggestion_ghost(
     let repl = replacement_tail(suggestion, line, partial, shell);
     let mut insert = repl.tail.clone().into_bytes();
     insert.extend(repl.caret_move());
-    let display = if repl.tail.starts_with('\x08') || repl.had_marker {
+    let display = if repl.tail.starts_with(ERASE) || repl.had_marker {
         // Not displayable inline: show the rest of the name instead.
         // Case-insensitive like the engine's filtering (#105): an
         // exact-case strip_prefix lost the ghost for `git CH`.
@@ -1802,9 +2061,42 @@ fn history_ghost(tail: &str) -> Option<GhostTail> {
     })
 }
 
+/// What accepting a suggestion writes.
+///
+/// A file whose name starts with `-` is an option to every command, however
+/// it is quoted. Spelled as a path it is a file again (#195).
+fn replacement_tail(
+    suggestion: &Suggestion,
+    line: &str,
+    partial: &Partial,
+    shell: Option<Shell>,
+) -> Replacement {
+    let is_path = matches!(
+        suggestion.suggestion_type,
+        SuggestionType::File | SuggestionType::Folder
+    );
+    if !is_path || suggestion.insert_value.is_some() || !suggestion.name.starts_with('-') {
+        return shell_replacement(suggestion, line, partial, shell);
+    }
+    let here = match shell {
+        #[cfg(windows)]
+        Some(Shell::Cmd) => ".\\",
+        _ => "./",
+    };
+    let path = Suggestion {
+        name: format!("{here}{}", suggestion.name),
+        ..suggestion.clone()
+    };
+    shell_replacement(&path, line, partial, shell)
+}
+
+/// Backspace. Not `\x08`, which ConPTY takes for Ctrl+Backspace: PowerShell and
+/// cmd then delete a word for every character that was to go (#305).
+const ERASE: &str = "\x7f";
+
 /// Given an accepted suggestion and the line so far, the bytes to write into
 /// the shell so the line ends with `insert_value` (or `name`).
-fn replacement_tail(
+fn shell_replacement(
     suggestion: &Suggestion,
     line: &str,
     partial: &Partial,
@@ -1844,7 +2136,7 @@ fn replacement_tail(
         // Otherwise erase the token and rewrite it whole. This is the path a
         // quoted or `--opt=`-split partial takes.
         None => {
-            let mut s = "\x08".repeat(partial.consumed);
+            let mut s = ERASE.repeat(partial.consumed);
             s.push_str(&target);
             s
         }
@@ -1854,6 +2146,7 @@ fn replacement_tail(
         tail,
         cursor_left,
         had_marker,
+        takes_value: target.ends_with('='),
     }
 }
 
@@ -3010,7 +3303,7 @@ mod tests {
     #[test]
     fn replacement_backspaces_when_prefix_mismatches() {
         let out = accept(&sug("pull"), "git ch").tail;
-        assert!(out.starts_with("\x08\x08"));
+        assert!(out.starts_with("\x7f\x7f"));
         assert!(out.ends_with("pull"));
     }
 
@@ -3112,7 +3405,7 @@ mod tests {
             ..Default::default()
         };
         let repl = accept(&s, "cat my");
-        assert_eq!(repl.tail, "\x08\x08'my file.txt'");
+        assert_eq!(repl.tail, "\x7f\x7f'my file.txt'");
 
         // An apostrophe in the name is spliced out of the quoted string.
         let s = Suggestion {
@@ -3120,7 +3413,7 @@ mod tests {
             suggestion_type: SuggestionType::File,
             ..Default::default()
         };
-        assert_eq!(accept(&s, "cat o").tail, "\x08'o'\\''brien.txt'");
+        assert_eq!(accept(&s, "cat o").tail, "\x7f'o'\\''brien.txt'");
     }
 
     /// Quoting follows the shell being wrapped. POSIX single-quote rules
@@ -3156,16 +3449,16 @@ mod tests {
 
         // POSIX shells keep the splice; fish accepts it too because a quote
         // outside single quotes escapes there.
-        assert_eq!(spaced(Shell::Bash), "\x08\x08\x08'Program Files'");
-        assert_eq!(apostrophe(Shell::Zsh), "\x08'o'\\''brien.txt'");
+        assert_eq!(spaced(Shell::Bash), "\x7f\x7f\x7f'Program Files'");
+        assert_eq!(apostrophe(Shell::Zsh), "\x7f'o'\\''brien.txt'");
         // PowerShell: single quotes with doubled quotes.
-        assert_eq!(spaced(Shell::Pwsh), "\x08\x08\x08'Program Files'");
-        assert_eq!(apostrophe(Shell::Powershell), "\x08'o''brien.txt'");
+        assert_eq!(spaced(Shell::Pwsh), "\x7f\x7f\x7f'Program Files'");
+        assert_eq!(apostrophe(Shell::Powershell), "\x7f'o''brien.txt'");
         // xonsh strings follow Python rules.
-        assert_eq!(apostrophe(Shell::Xonsh), "\x08'o\\'brien.txt'");
+        assert_eq!(apostrophe(Shell::Xonsh), "\x7f'o\\'brien.txt'");
         // Nushell quotes normally, but has no escape inside single quotes.
-        assert_eq!(spaced(Shell::Nu), "\x08\x08\x08'Program Files'");
-        assert_eq!(apostrophe(Shell::Nu), "\x08\"o'brien.txt\"");
+        assert_eq!(spaced(Shell::Nu), "\x7f\x7f\x7f'Program Files'");
+        assert_eq!(apostrophe(Shell::Nu), "\x7f\"o'brien.txt\"");
     }
 
     #[cfg(windows)]
@@ -3181,7 +3474,7 @@ mod tests {
             Some(Shell::Cmd),
         )
         .tail;
-        assert_eq!(spaced, "\x08\x08\x08\"Program Files\"");
+        assert_eq!(spaced, "\x7f\x7f\x7f\"Program Files\"");
     }
 
     /// Plain names stay unquoted, and `insert_value` is spec-authored shell
@@ -3212,7 +3505,7 @@ mod tests {
 
     #[test]
     fn replacement_divergent_backspaces_all() {
-        assert_eq!(accept(&sug("status"), "git xyz").tail, "\x08\x08\x08status");
+        assert_eq!(accept(&sug("status"), "git xyz").tail, "\x7f\x7f\x7fstatus");
     }
 
     #[test]
@@ -3421,7 +3714,7 @@ mod tests {
         // …but accepting it rewrites the token quoted, like popup accept.
         let mut pending = Some(ghost);
         let wrote = press(b"\x1b[C", false, &mut pending, &mut PopupMode::Hidden, &[]);
-        assert_eq!(wrote, b"\x08'a b.txt'");
+        assert_eq!(wrote, b"\x7f'a b.txt'");
     }
 
     fn keys(units: &[StdinUnit]) -> Vec<&[u8]> {
@@ -3553,7 +3846,7 @@ mod tests {
         assert!(!ghost.display.chars().any(char::is_control));
         let mut pending = Some(ghost);
         let wrote = press(b"\x1b[C", false, &mut pending, &mut PopupMode::Hidden, &[]);
-        assert_eq!(wrote, b"\x08'a bid[2J'");
+        assert_eq!(wrote, b"\x7f'a bid[2J'");
 
         // Popup accept.
         let mut mode = PopupMode::Visible { cursor: 0 };
@@ -3575,17 +3868,17 @@ mod tests {
             external: true,
             ..Default::default()
         };
-        assert_eq!(accept(&branch, "git checkout fe").tail, "\x08\x08'feat;id'");
+        assert_eq!(accept(&branch, "git checkout fe").tail, "\x7f\x7f'feat;id'");
         assert_eq!(
             accept_as(&branch, "git checkout fe", Some(Shell::Pwsh)).tail,
-            "\x08\x08'feat;id'"
+            "\x7f\x7f'feat;id'"
         );
 
         let line = "git checkout fe";
         let ghost =
             suggestion_ghost(&branch, line, &current_partial(line), Some(Shell::Bash)).unwrap();
         assert_eq!(ghost.display, "at;id");
-        assert_eq!(ghost.insert, b"\x08\x08'feat;id'");
+        assert_eq!(ghost.insert, b"\x7f\x7f'feat;id'");
 
         let mut mode = PopupMode::Visible { cursor: 0 };
         let wrote = press(
@@ -3649,5 +3942,121 @@ mod tests {
             InputEffect::ForwardedNavigation
         );
         assert_eq!(pty.writes.borrow().as_slice(), b"\x1b[C");
+    }
+
+    fn fake_pty() -> FakePty {
+        FakePty {
+            writes: Default::default(),
+            queued_output: Default::default(),
+            repeat_output: Cell::new(false),
+            reads: Cell::new(0),
+        }
+    }
+
+    /// #114, #276: everything there is in one go, but never without end.
+    #[test]
+    fn a_burst_is_read_whole_and_endless_output_is_cut() {
+        let pty = fake_pty();
+        pty.queued_output.borrow_mut().extend([
+            b"one ".to_vec(),
+            b"two ".to_vec(),
+            b"three".to_vec(),
+        ]);
+        let mut buf = vec![0; 4096];
+        let n = read_burst(&pty, &mut buf);
+        assert_eq!(&buf[..n], b"one two three");
+        assert_eq!(read_burst(&pty, &mut buf), 0);
+        pty.repeat_output.set(true);
+        assert_eq!(read_burst(&pty, &mut buf), buf.len());
+    }
+
+    #[test]
+    fn only_output_on_the_cursor_row_is_inline() {
+        for echo in [
+            "a",
+            "日本",
+            "\x08 \x08",
+            "\r\x1b[C\x1b[C\x1b[K",
+            "\x1b[7mgit\x1b[27m\x1b[3D\x07",
+            "",
+        ] {
+            assert!(is_inline(echo.as_bytes()), "{echo:?}");
+        }
+        for other in [
+            "\r\n",
+            "\x1b[J",
+            "\x1b[A",
+            "\x1b[2;1H",
+            "\x1bM",
+            "\x1b]0;title\x07",
+            "\x1b[?1049h",
+            "a\x1b[",
+            "\x1b",
+        ] {
+            assert!(!is_inline(other.as_bytes()), "{other:?}");
+        }
+    }
+
+    /// #263: the terminal's answers to our questions stay here, those to the
+    /// shell's are passed on, and keys that look alike are keys.
+    #[test]
+    fn cursor_reports_reach_whoever_asked() {
+        let mut reports = CursorReports::default();
+        let mut out = Vec::new();
+        // Shift-F3 on several terminals.
+        assert_eq!(
+            reports.take_answers(b"\x1b[1;2R"),
+            ((&b"\x1b[1;2R"[..]).into(), None)
+        );
+        reports.saw_output(b"prompt\x1b[6n");
+        reports.ask(&mut out, 4);
+        assert_eq!(out, CURSOR_QUESTION);
+        assert!(reports.awaiting());
+        let (rest, off_by) = reports.take_answers(b"a\x1b[8;3Rb\x1b[8;3Rc");
+        assert_eq!((&*rest, off_by), (&b"a\x1b[8;3Rbc"[..], Some(3)));
+        assert!(!reports.awaiting());
+        // After two resizes only the second answer means anything.
+        reports.ask(&mut out, 4);
+        reports.ask(&mut out, 9);
+        assert_eq!(
+            reports.take_answers(b"\x1b[20;1R"),
+            ((&b""[..]).into(), None)
+        );
+        assert_eq!(
+            reports.take_answers(b"\x1b[10;1R"),
+            ((&b""[..]).into(), Some(0))
+        );
+        assert_eq!(reports.take_answers(b"x"), ((&b"x"[..]).into(), None));
+    }
+
+    /// #194
+    #[test]
+    fn no_space_follows_an_option_that_takes_its_value_attached() {
+        assert!(accept(&sug("--execute="), "wget --exe").takes_value);
+        assert!(!accept(&sug("--version"), "wget --ver").takes_value);
+    }
+
+    /// #195: a file named like an option, and zsh's `=command`.
+    #[test]
+    fn file_names_are_never_read_as_options() {
+        let file = |name: &str| Suggestion {
+            suggestion_type: SuggestionType::File,
+            ..sug(name)
+        };
+        assert_eq!(accept(&file("-rf.txt"), "cat ").tail, "./-rf.txt");
+        assert_eq!(accept(&file("-rf.txt"), "cat -r").tail, "\x7f\x7f./-rf.txt");
+        assert_eq!(accept(&file("-a b"), "cat ").tail, "'./-a b'");
+        assert_eq!(accept(&file("dir/-x"), "cat ").tail, "dir/-x");
+        assert_eq!(accept(&file("=ls"), "cat ").tail, "'=ls'");
+        assert_eq!(accept(&sug("-rf"), "rm ").tail, "-rf");
+        let ghost = suggestion_ghost(
+            &file("-rf.txt"),
+            "cat -r",
+            &current_partial("cat -r"),
+            Some(Shell::Bash),
+        )
+        .unwrap();
+        assert_eq!(ghost.display, "f.txt");
+        assert_eq!(ghost.insert, b"\x7f\x7f./-rf.txt");
     }
 }

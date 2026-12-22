@@ -6,6 +6,23 @@
 //! answer: "what has the user typed on the current command line?".
 
 use crate::ansi::IsEvent;
+use std::cell::Cell;
+
+thread_local! {
+    /// Set while the terminal emulator runs. Its panics are caught, so the
+    /// session's panic hook must not take the terminal out of raw mode.
+    static EMULATING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Is a panic on this thread one the tracker is about to catch?
+pub fn emulating() -> bool {
+    EMULATING.get()
+}
+
+/// Longest typeahead kept for telling it apart from prompt text.
+const MAX_TYPEAHEAD: usize = 1024;
+/// Blanks that separate the command from a right-hand prompt.
+const RIGHT_PROMPT_GAP: usize = 4;
 
 pub struct TermTracker {
     parser: vt100::Parser,
@@ -13,6 +30,11 @@ pub struct TermTracker {
     cols: u16,
     cwd: String,
     state: CmdState,
+    /// Where the last fed byte left the escape-sequence grammar.
+    sequence: Sequence,
+    /// ConPTY can deliver prompt markers before the paint they belong to. On
+    /// a Unix PTY the byte order is exact, so PromptEnd is always the anchor.
+    markers_before_paint: bool,
     /// Deferred PromptEnd: ConPTY sends OSC markers in a separate
     /// chunk before the screen-painting bytes, so the cursor is at
     /// (0,0) when PE fires. This flag defers anchor-setting until
@@ -25,8 +47,46 @@ pub struct TermTracker {
     /// post-prompt position and must be snapshotted then; deferring to
     /// the next chunk anchors after typeahead echo (#102).
     saw_prompt_paint: bool,
+    /// Text sent to the shell since the last submitted line.
+    typeahead: Vec<char>,
+    /// The command as it stood when the cursor last left its line: what a
+    /// continuation prompt continues.
+    submitted: String,
     /// `INSH_DUMP_BYTES` debug transcript, opened once at startup.
     byte_dump: Option<std::fs::File>,
+}
+
+/// The escape-sequence state the emulator is in between two bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Sequence {
+    #[default]
+    Ground,
+    Escape,
+    /// A control sequence, with the value of its first parameter so far.
+    Control {
+        param: u32,
+        more: bool,
+    },
+    /// OSC, DCS and the like, up to BEL or an escape.
+    Text,
+}
+
+/// The start of the command: where the prompt ended.
+#[derive(Debug, Clone)]
+struct Anchor {
+    row: u16,
+    col: u16,
+    /// First row of the logical line `row` is on. A wrapped prompt can start
+    /// this line before the anchor.
+    line_start: u16,
+    /// Text left of the anchor on its row, as last seen.
+    prompt: String,
+    /// The whole anchor row, as last seen.
+    line: String,
+    /// The cursor is on some other line, so there is no command to complete.
+    away: bool,
+    /// Column and text of a right-hand prompt on the anchor row.
+    right_prompt: Option<(u16, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -34,17 +94,20 @@ pub struct CmdState {
     /// First visible row occupied by the entire prompt, including preceding
     /// lines of a multiline prompt. Popup rows must stay outside this region.
     prompt_start_row: Option<u16>,
-    /// Screen row where the prompt ended — our "start of command" anchor.
-    /// `None` before the first prompt is observed. Screen-relative, so it is
-    /// re-derived whenever the screen scrolls (see `refresh_command`).
-    prompt_end_row: Option<usize>,
-    prompt_end_col: Option<usize>,
-    /// Logical line containing the command anchor. A wrapped prompt can start
-    /// this line before `prompt_end_row`; that difference is not scrolling.
-    command_line_start_row: Option<u16>,
+    /// `None` before the first prompt is observed. Screen-relative, so it
+    /// moves whenever the screen scrolls (see `scrolled`).
+    anchor: Option<Anchor>,
     command_last_row: u16,
     /// True between PromptStart and PromptEnd.
     in_prompt: bool,
+    /// Earlier lines of a command that is being continued.
+    continued: String,
+    /// `continued` and the part of `command` before the cursor.
+    before_cursor: String,
+    /// Is the cursor inside the command, rather than above it?
+    cursor_in_command: bool,
+    /// First column of a right-hand prompt after the cursor.
+    right_prompt_col: Option<u16>,
     /// Last snapshot of the *whole* command line, not just the part before
     /// the cursor.
     pub command: String,
@@ -63,10 +126,14 @@ impl TermTracker {
             cols,
             cwd: String::new(),
             state: CmdState::default(),
+            sequence: Sequence::default(),
+            markers_before_paint: cfg!(windows),
             pending_prompt_end: false,
             terminal_app_active: false,
             saw_prompt_marker: false,
             saw_prompt_paint: false,
+            typeahead: Vec::new(),
+            submitted: String::new(),
             byte_dump: open_byte_dump(std::env::var_os("INSH_DUMP_BYTES").as_deref()),
         }
     }
@@ -84,7 +151,7 @@ impl TermTracker {
     }
 
     pub fn has_prompt_anchor(&self) -> bool {
-        self.state.prompt_end_row.is_some()
+        self.state.anchor.as_ref().is_some_and(|a| !a.away)
     }
 
     /// Should a keystroke anchor the command at the cursor?
@@ -96,7 +163,7 @@ impl TermTracker {
     /// completed whatever was typed into a REPL, `cat`, or typed ahead of a
     /// running command, and drew popups over its output (#213).
     pub fn wants_fallback_anchor(&self) -> bool {
-        self.state.prompt_end_row.is_none() && (!self.saw_prompt_marker || self.pending_prompt_end)
+        !self.has_prompt_anchor() && (!self.saw_prompt_marker || self.pending_prompt_end)
     }
 
     /// Fallback for platforms where OSC 6973 markers are stripped
@@ -105,11 +172,35 @@ impl TermTracker {
     /// right after the prompt, so its position IS the prompt end.
     pub fn set_fallback_anchor(&mut self) {
         let (r, c) = self.parser.screen().cursor_position();
+        let pending = self.pending_prompt_end;
+        self.set_anchor(r, c);
+        // The prompt this PromptEnd belongs to has still not been painted.
+        self.pending_prompt_end = pending;
         self.state.prompt_start_row = Some(logical_line_start(self.parser.screen(), r));
-        self.state.prompt_end_row = Some(r as usize);
-        self.state.prompt_end_col = Some(c as usize);
-        self.state.command_line_start_row = Some(logical_line_start(self.parser.screen(), r));
         self.state.command_last_row = logical_line_end(self.parser.screen(), r, self.rows);
+    }
+
+    /// Text on its way to the shell. A prompt whose markers arrive before its
+    /// paint can be painted together with the echo of what was typed ahead;
+    /// knowing the typed text is what tells the two apart (#160).
+    pub fn note_input(&mut self, bytes: &[u8]) {
+        if !self.markers_before_paint {
+            return;
+        }
+        if bytes.first() == Some(&0x1b) {
+            self.typeahead.clear();
+            return;
+        }
+        for ch in String::from_utf8_lossy(bytes).chars() {
+            match ch {
+                '\x08' | '\x7f' => {
+                    self.typeahead.pop();
+                }
+                c if c.is_control() => self.typeahead.clear(),
+                c if self.typeahead.len() < MAX_TYPEAHEAD => self.typeahead.push(c),
+                _ => {}
+            }
+        }
     }
 
     pub fn rows(&self) -> u16 {
@@ -153,31 +244,33 @@ impl TermTracker {
     /// hold) made the answer tautologically `true`, so ghost text happily
     /// erased the suffix of a line the user had cursored back into.
     pub fn cursor_at_command_end(&self) -> bool {
-        if self.state.prompt_end_row.is_none() {
+        if !self.has_prompt_anchor() {
             return true;
         }
-        self.state.cursor_offset == self.state.command.chars().count()
+        self.state.cursor_in_command
+            && self.state.cursor_offset == self.state.command.chars().count()
+    }
+
+    /// Is the cursor within the command? It can be above it, when a program
+    /// or a widget moves it there.
+    pub fn cursor_in_command(&self) -> bool {
+        self.state.cursor_in_command
     }
 
     /// The command text up to the cursor. Completions are computed from what
     /// precedes the cursor, not from the whole line — with the cursor after
-    /// `git s` in `git status`, the candidate is `s`, not `status`.
+    /// `git s` in `git status`, the candidate is `s`, not `status`. Lines
+    /// entered at earlier continuation prompts come first.
     pub fn command_before_cursor(&self) -> &str {
-        if self.state.cursor_offset == 0 {
-            return "";
-        }
-        if self.cursor_at_command_end() {
-            return &self.state.command;
-        }
-        match self
-            .state
-            .command
-            .char_indices()
-            .nth(self.state.cursor_offset)
-        {
-            Some((idx, _)) => &self.state.command[..idx],
-            None => &self.state.command,
-        }
+        &self.state.before_cursor
+    }
+
+    /// Columns ghost text may use before it reaches a right-hand prompt, or
+    /// `None` when the rest of the row is free.
+    pub fn room_before_right_prompt(&self) -> Option<usize> {
+        let col = self.state.right_prompt_col?;
+        // Leave one blank between the two.
+        Some(usize::from(col.saturating_sub(self.state.cursor_col)).saturating_sub(1))
     }
 
     /// Screen row `row` as terminal bytes: its text with the attributes it
@@ -190,22 +283,69 @@ impl TermTracker {
     /// Called on SIGWINCH — tell the headless vt parser about the new
     /// geometry so cursor tracking stays consistent with the real tty.
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.parser.screen_mut().set_size(rows, cols);
+        self.rebuild(rows.max(1), cols.max(1), 0);
+    }
+
+    /// Move everything `by` rows down, or up when negative. Terminals differ
+    /// in what a height change does to the rows on screen, so after a resize
+    /// the terminal is asked where its cursor is and the tracker follows.
+    pub fn shift_rows(&mut self, by: i32) {
+        if by != 0 && !self.parser.screen().alternate_screen() {
+            self.rebuild(self.rows, self.cols, by);
+        }
+    }
+
+    /// Replay the screen into a fresh emulator of another size, rewrapping
+    /// lines the way terminals do.
+    ///
+    /// The emulator's own resize cuts rows at the new width. That leaves half
+    /// a wide character in the last column, and the next write or erase there
+    /// panics (#262); it also drops the bottom rows, where the prompt is,
+    /// and loses the column the prompt ended at (#162, #263).
+    fn rebuild(&mut self, rows: u16, cols: u16, shift: i32) {
+        // A full-screen program repaints itself after a resize; what has to
+        // survive is the main screen behind it.
+        let alternate = self.parser.screen().alternate_screen();
+        if alternate {
+            self.emulate(b"\x1b[?47l");
+        }
+        let replay = {
+            let screen = self.parser.screen();
+            let anchor = self.state.anchor.as_ref().map(|a| (a.row, a.col));
+            let prompt = self.state.prompt_start_row.map(|row| (row, 0));
+            Replay::new(screen, cols, shift, [anchor, prompt])
+        };
         self.rows = rows;
         self.cols = cols;
-        let (r, c) = self.parser.screen().cursor_position();
-        self.state.cursor_row = r;
-        self.state.cursor_col = c;
-        self.state.prompt_start_row = self.state.prompt_start_row.map(|r| r.min(rows - 1));
-        self.state.command_last_row = self.state.command_last_row.min(rows - 1);
-        self.state.prompt_end_row = self
-            .state
-            .prompt_end_row
-            .map(|r| r.min((rows - 1) as usize));
-        self.state.command_line_start_row = self
-            .state
-            .prompt_end_row
-            .map(|r| logical_line_start(self.parser.screen(), r as u16));
+        self.parser = vt100::Parser::new(rows, cols, 0);
+        self.sequence = Sequence::Ground;
+        self.emulate(&replay.bytes);
+        let lost = replay.rows.saturating_sub(usize::from(rows));
+        let visible = |(row, col): (usize, u16)| {
+            let row = u16::try_from(row.checked_sub(lost)?).ok()?;
+            Some((row.min(rows - 1), col))
+        };
+        if let Some((row, col)) = replay.cursor.map(|at| visible(at).unwrap_or((0, at.1))) {
+            self.emulate(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+        }
+        let [anchor, prompt] = replay.marks;
+        self.state.prompt_start_row = prompt.map(|at| visible(at).map_or(0, |(row, _)| row));
+        let away = self.state.anchor.as_ref().is_some_and(|a| a.away);
+        let pending = self.pending_prompt_end;
+        match anchor.and_then(visible) {
+            Some((row, col)) => {
+                self.set_anchor(row, col);
+                self.pending_prompt_end = pending;
+                if let Some(anchor) = &mut self.state.anchor {
+                    anchor.away = away;
+                }
+            }
+            None => self.state.anchor = None,
+        }
+        if alternate {
+            self.emulate(b"\x1b[?1049h");
+        }
+        self.refresh_command();
     }
 
     /// Feed cleaned bytes (no OSC 6973) into the parser and refresh cmd state.
@@ -259,14 +399,10 @@ impl TermTracker {
         if self.state.in_prompt && !bytes.is_empty() {
             self.saw_prompt_paint = true;
         }
-        if self.state.in_prompt || starts_prompt || self.pending_prompt_end {
-            self.process_prompt_paint(bytes);
-        } else {
-            self.parser.process(bytes);
-        }
+        self.run(bytes, starts_prompt);
         if self.parser.screen().alternate_screen() {
             if !self.terminal_app_active {
-                self.clear_anchor();
+                self.state.anchor = None;
             }
             self.terminal_app_active = true;
         } else if starts_prompt || (was_alternate_screen && !self.saw_prompt_marker) {
@@ -279,36 +415,40 @@ impl TermTracker {
         // must wait for a feed() with actual bytes before reading the
         // cursor position.
         if self.pending_prompt_end && !bytes.is_empty() {
-            self.pending_prompt_end = false;
-            let (r, c) = self.parser.screen().cursor_position();
-            self.state.prompt_end_row = Some(r as usize);
-            self.state.prompt_end_col = Some(c as usize);
-            self.state.command_line_start_row = Some(logical_line_start(self.parser.screen(), r));
+            let (row, col) = self.before_typeahead();
+            self.set_anchor(row, col);
         }
         for ev in events {
             match ev {
                 IsEvent::PromptStart => {
-                    self.state.in_prompt = true;
-                    self.state.prompt_end_row = None;
-                    self.state.prompt_end_col = None;
-                    self.state.command_line_start_row = None;
-                    self.state.command.clear();
-                    self.pending_prompt_end = false;
-                    // Bytes in this same chunk are prompt paint.
-                    self.saw_prompt_paint = !bytes.is_empty();
+                    self.state.continued.clear();
+                    self.submitted.clear();
+                    self.begin_prompt(!bytes.is_empty());
+                }
+                IsEvent::Continuation => {
+                    let line = std::mem::take(&mut self.submitted);
+                    let escapes = line.len() - line.trim_end_matches('\\').len();
+                    if escapes % 2 == 1 {
+                        // An escaped newline joins the two lines.
+                        self.state.continued.push_str(&line[..line.len() - 1]);
+                    } else {
+                        self.state.continued.push_str(&line);
+                        self.state.continued.push('\n');
+                    }
+                    self.begin_prompt(!bytes.is_empty());
+                }
+                // The lines of a here-document are text, not commands.
+                IsEvent::PromptEnd if in_here_document(&self.state.continued) => {
+                    self.state.in_prompt = false;
                 }
                 IsEvent::PromptEnd => {
                     self.state.in_prompt = false;
-                    if self.saw_prompt_paint {
+                    if self.saw_prompt_paint || !self.markers_before_paint {
                         // Paint already processed: snapshot the cursor
                         // as of PromptEnd. Deferring would anchor after
                         // the typeahead echo in the next chunk (#102).
-                        let (r, c) = self.parser.screen().cursor_position();
-                        self.state.prompt_end_row = Some(r as usize);
-                        self.state.prompt_end_col = Some(c as usize);
-                        self.state.command_line_start_row =
-                            Some(logical_line_start(self.parser.screen(), r));
-                        self.pending_prompt_end = false;
+                        let (row, col) = self.parser.screen().cursor_position();
+                        self.set_anchor(row, col);
                     } else {
                         // ConPTY: markers arrive before the paint bytes,
                         // so defer until the next non-empty chunk.
@@ -318,157 +458,455 @@ impl TermTracker {
                 IsEvent::Cwd(p) => self.cwd = p.clone(),
             }
         }
-        // Second deferred check: if PE fired in THIS call and bytes
-        // were non-empty (Unix — bytes and events in same chunk), the
-        // cursor is already at the correct post-prompt position.
-        if self.pending_prompt_end && !bytes.is_empty() {
-            self.pending_prompt_end = false;
-            let (r, c) = self.parser.screen().cursor_position();
-            self.state.prompt_end_row = Some(r as usize);
-            self.state.prompt_end_col = Some(c as usize);
-            self.state.command_line_start_row = Some(logical_line_start(self.parser.screen(), r));
-        }
     }
 
-    /// Follow prompt rows when painting at the bottom scrolls them upward.
-    /// Split only at line feeds: wrapping stays in the same logical line and
-    /// its first visible row exposes the scroll distance. A line feed at the
-    /// bottom accounts for the additional scroll into a new logical line.
-    fn process_prompt_paint(&mut self, bytes: &[u8]) {
-        for span in bytes.split_inclusive(|b| *b == b'\n') {
-            let newline = span.last() == Some(&b'\n');
-            let paint = if newline {
-                &span[..span.len() - 1]
-            } else {
-                span
-            };
-            let before = logical_line_start(
-                self.parser.screen(),
-                self.parser.screen().cursor_position().0,
-            );
-            self.parser.process(paint);
-            let after = logical_line_start(
-                self.parser.screen(),
-                self.parser.screen().cursor_position().0,
-            );
-            let mut scrolled = before.saturating_sub(after);
-            if newline {
-                let before = self.parser.screen().cursor_position().0;
-                self.parser.process(b"\n");
-                if before == self.rows - 1 && self.parser.screen().cursor_position().0 == before {
-                    scrolled = scrolled.saturating_add(1);
+    fn begin_prompt(&mut self, painted: bool) {
+        self.state.in_prompt = true;
+        self.state.anchor = None;
+        self.pending_prompt_end = false;
+        // Bytes in this same chunk are prompt paint.
+        self.saw_prompt_paint = painted;
+    }
+
+    /// Start the command at this position.
+    fn set_anchor(&mut self, row: u16, col: u16) {
+        let screen = self.parser.screen();
+        self.state.anchor = Some(Anchor {
+            row,
+            col,
+            line_start: logical_line_start(screen, row),
+            prompt: row_text(screen, row, 0, col),
+            line: row_text(screen, row, 0, self.cols),
+            away: false,
+            right_prompt: None,
+        });
+        self.pending_prompt_end = false;
+    }
+
+    /// The cursor position, or the start of what was typed ahead when its
+    /// echo is already on screen in front of the cursor (#160).
+    fn before_typeahead(&self) -> (u16, u16) {
+        let screen = self.parser.screen();
+        let (row, col) = screen.cursor_position();
+        let mut line = Vec::new();
+        for r in logical_line_start(screen, row)..=row {
+            for c in 0..if r == row { col } else { self.cols } {
+                let Some(cell) = screen.cell(r, c).filter(|c| !c.is_wide_continuation()) else {
+                    continue;
+                };
+                if cell.has_contents() {
+                    line.extend(cell.contents().chars().map(|ch| (ch, (r, c))));
+                } else {
+                    line.push((' ', (r, c)));
                 }
             }
-            if let Some(row) = &mut self.state.prompt_start_row {
-                *row = row.saturating_sub(scrolled);
+        }
+        (1..=self.typeahead.len().min(line.len()))
+            .rev()
+            .map(|len| (&line[line.len() - len..], &self.typeahead[..len]))
+            .find(|(echo, typed)| echo.iter().map(|(ch, _)| ch).eq(typed.iter()))
+            .map_or((row, col), |(echo, _)| echo[0].1)
+    }
+
+    /// Feed the emulator, keeping the prompt rows in step with scrolling.
+    ///
+    /// While the shell owns the line, text and line feeds are fed separately
+    /// from everything else: each of them either moves the cursor or scrolls
+    /// by one row, and which of the two happened shows in where it ends up.
+    /// Judging by the cursor's row alone took a cursor that had moved up for
+    /// a screen that had scrolled, and read earlier output as the command
+    /// (#161).
+    fn run(&mut self, bytes: &[u8], starts_prompt: bool) {
+        let mut fed = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            match &mut self.sequence {
+                Sequence::Ground => {
+                    let tracked = starts_prompt
+                        || self.state.in_prompt
+                        || self.pending_prompt_end
+                        || self.state.anchor.is_some();
+                    let text = bytes[at..]
+                        .iter()
+                        .position(|b| *b < b' ' || *b == 0x7f)
+                        .unwrap_or(bytes.len() - at);
+                    if text > 0 {
+                        if tracked {
+                            self.emulate(&bytes[fed..at]);
+                            self.write_text(&bytes[at..at + text]);
+                            fed = at + text;
+                        }
+                        at += text;
+                        continue;
+                    }
+                    match byte {
+                        0x1b => self.sequence = Sequence::Escape,
+                        b'\n' | 0x0b | 0x0c if tracked => {
+                            self.emulate(&bytes[fed..at]);
+                            self.line_feed();
+                            fed = at + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                Sequence::Escape => {
+                    self.sequence = match byte {
+                        b'[' => Sequence::Control {
+                            param: 0,
+                            more: false,
+                        },
+                        b']' | b'P' | b'X' | b'^' | b'_' => Sequence::Text,
+                        0x18 | 0x1a => Sequence::Ground,
+                        0x00..=0x2f => Sequence::Escape,
+                        _ => Sequence::Ground,
+                    }
+                }
+                Sequence::Control { param, more } => match byte {
+                    b'0'..=b'9' if !*more => {
+                        *param = param
+                            .saturating_mul(10)
+                            .saturating_add((byte - b'0').into());
+                    }
+                    b';' | b':' => *more = true,
+                    0x40..=0x7e => {
+                        // The emulator performs these one row or cell at a
+                        // time, as often as it is told to: `ESC[65535@` took
+                        // it seconds (#272). More than fills the screen has
+                        // no further effect.
+                        let limit = match byte {
+                            b'@' => Some(self.cols),
+                            b'L' | b'T' => Some(self.rows),
+                            _ => None,
+                        };
+                        if let Some(limit) = limit.filter(|limit| *param > u32::from(*limit)) {
+                            // Its parameters are already in the parser:
+                            // cancel the sequence and restate it.
+                            self.emulate(&bytes[fed..at]);
+                            self.emulate(format!("\x18\x1b[{limit}{}", byte as char).as_bytes());
+                            fed = at + 1;
+                        }
+                        self.sequence = Sequence::Ground;
+                    }
+                    0x1b => self.sequence = Sequence::Escape,
+                    0x18 | 0x1a => self.sequence = Sequence::Ground,
+                    _ => {}
+                },
+                Sequence::Text => match byte {
+                    0x1b => self.sequence = Sequence::Escape,
+                    0x07 | 0x18 | 0x1a => self.sequence = Sequence::Ground,
+                    _ => {}
+                },
+            }
+            at += 1;
+        }
+        self.emulate(&bytes[fed..]);
+    }
+
+    /// Text only moves the cursor right, or on to the next row. Ending
+    /// further left on the same row means the screen scrolled under it; half
+    /// a row at a time, that cannot happen twice.
+    fn write_text(&mut self, text: &[u8]) {
+        for piece in text.chunks(usize::from(self.cols / 2).max(1)) {
+            let before = self.parser.screen().cursor_position();
+            self.emulate(piece);
+            let after = self.parser.screen().cursor_position();
+            if after.0 == before.0 && after.1 < before.1 {
+                self.scrolled();
             }
         }
     }
 
-    fn clear_anchor(&mut self) {
-        self.state.prompt_end_row = None;
-        self.state.prompt_end_col = None;
-        self.state.command_line_start_row = None;
-        self.state.command.clear();
-        self.state.cursor_offset = 0;
+    fn line_feed(&mut self) {
+        if self.has_prompt_anchor() {
+            // Possibly Enter: a continuation prompt would need this line.
+            self.refresh_command();
+            if let Some(anchor) = &self.state.anchor
+                && !anchor.away
+                && self.state.cursor_row >= anchor.row
+            {
+                self.submitted.clone_from(&self.state.command);
+            }
+        }
+        let before = self.parser.screen().cursor_position().0;
+        self.emulate(b"\n");
+        if self.parser.screen().cursor_position().0 == before {
+            self.scrolled();
+        }
+    }
+
+    /// The screen moved up by one row, and the prompt with it.
+    fn scrolled(&mut self) {
+        if let Some(row) = &mut self.state.prompt_start_row {
+            *row = row.saturating_sub(1);
+        }
+        self.state.anchor = self.state.anchor.take().and_then(|mut anchor| {
+            anchor.row = anchor.row.checked_sub(1)?;
+            anchor.line_start = anchor.line_start.saturating_sub(1);
+            Some(anchor)
+        });
+    }
+
+    /// Run the emulator. It panics on some input it did not foresee, and this
+    /// is the event loop's thread: losing track of one line is recoverable,
+    /// losing the user's shell is not.
+    fn emulate(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        EMULATING.set(true);
+        let parser = &mut self.parser;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parser.process(bytes);
+        }));
+        EMULATING.set(false);
+        if outcome.is_err() {
+            self.parser = vt100::Parser::new(self.rows, self.cols, 0);
+            self.sequence = Sequence::Ground;
+            self.pending_prompt_end = false;
+            self.state.anchor = None;
+            self.state.prompt_start_row = None;
+        }
     }
 
     fn refresh_command(&mut self) {
-        let (cursor_row, cursor_col) = self.parser.screen().cursor_position();
-        self.state.cursor_row = cursor_row;
-        self.state.cursor_col = cursor_col;
-
-        let (Some(pr), Some(pc)) = (self.state.prompt_end_row, self.state.prompt_end_col) else {
-            // No anchor — nothing to extract. Keep command empty so
-            // renderers don't draw anything.
-            self.state.command.clear();
-            self.state.cursor_offset = 0;
+        let screen = self.parser.screen();
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let state = &mut self.state;
+        state.cursor_row = cursor_row;
+        state.cursor_col = cursor_col;
+        state.command.clear();
+        state.before_cursor.clear();
+        state.cursor_offset = 0;
+        state.cursor_in_command = false;
+        state.right_prompt_col = None;
+        // Without an anchor there is nothing to extract, and an empty command
+        // makes renderers draw nothing.
+        let Some(anchor) = state.anchor.as_mut() else {
             return;
         };
 
-        let screen = self.parser.screen();
         // Where does the logical line under the cursor actually begin? A row
         // that wraps into its successor marks the continuation, so walking up
-        // through wrapped rows finds the line's first screen row no matter how
-        // far the screen has scrolled since the prompt was drawn.
-        let first_row = logical_line_start(screen, cursor_row) as usize;
-
-        let line_start = self.state.command_line_start_row.unwrap_or(pr as u16) as usize;
-        let pr = if first_row < line_start {
-            // The screen scrolled: the prompt moved up by `line_start - first_row`
-            // rows. The stored anchor now points at unrelated text — typing
-            // past the bottom row used to reduce the tracked command to just
-            // its last wrapped fragment. Re-anchor to where the line really is.
-            let scrolled = line_start - first_row;
-            let anchor = pr.saturating_sub(scrolled);
-            self.state.prompt_end_row = Some(anchor);
-            self.state.command_line_start_row = Some(first_row as u16);
-            if let Some(row) = &mut self.state.prompt_start_row {
-                *row = row.saturating_sub(scrolled as u16);
+        // through wrapped rows finds the line's first screen row.
+        let first_row = logical_line_start(screen, cursor_row);
+        if anchor.away || first_row != anchor.line_start {
+            let blank = anchor.prompt.trim().is_empty();
+            let prompt_at = |row: u16| {
+                !blank && row < self.rows && row_text(screen, row, 0, anchor.col) == anchor.prompt
+            };
+            let in_place = if blank {
+                row_text(screen, anchor.row, 0, self.cols) == anchor.line
+            } else {
+                prompt_at(anchor.row)
+            };
+            let above = first_row < anchor.line_start;
+            let here = first_row + (anchor.row - anchor.line_start);
+            if first_row == anchor.line_start || !in_place {
+                // Back on the command's line, or the shell repainted its
+                // prompt somewhere else, as zsh does to clear the screen.
+                // The prompt itself has to be there: a nested shell that
+                // never sourced our integration prints its own, and reading
+                // from a stale anchor would feed arbitrary output to the
+                // suggestion engine.
+                if !prompt_at(here) && !(blank && above && !anchor.away) {
+                    anchor.away = true;
+                    return;
+                }
+                anchor.away = false;
+                anchor.row = here;
+                anchor.line_start = first_row;
+            } else if !above || anchor.away {
+                anchor.away = true;
+                return;
             }
-            anchor
-        } else if first_row > line_start {
-            // The cursor is on a *different* logical line than the anchor.
-            // This is the stale-anchor case: a nested shell (`sudo su`) that
-            // never sourced our integration emits its own prompts, so no fresh
-            // PromptStart/End arrives and the old anchor drifts. Extracting
-            // from it would feed arbitrary prior output to the suggestion
-            // engine. Drop the anchor and wait for a real PromptEnd.
-            self.clear_anchor();
-            return;
-        } else {
-            pr
-        };
-
-        // A prompt that has scrolled off the top leaves us no way to know how
-        // many columns of the first visible row belong to it.
-        if pc > self.cols as usize {
-            self.clear_anchor();
-            return;
+            // Otherwise the cursor is above an untouched command line.
         }
 
-        let cols = self.cols as usize;
-        let last_row = logical_line_end(screen, pr as u16, self.rows) as usize;
-        self.state.command_last_row = last_row as u16;
+        let last_row = logical_line_end(screen, anchor.row, self.rows);
+        state.command_last_row = last_row;
+        anchor.prompt = row_text(screen, anchor.row, 0, anchor.col);
+        anchor.line = row_text(screen, anchor.row, 0, self.cols);
+        state.cursor_in_command = (anchor.row..=last_row).contains(&cursor_row)
+            && (cursor_row, cursor_col) >= (anchor.row, anchor.col);
+        let right_prompt = (state.cursor_in_command && last_row == anchor.row)
+            .then(|| right_prompt(screen, anchor, cursor_col))
+            .flatten();
+        state.right_prompt_col = right_prompt.as_ref().map(|(col, _)| *col);
+        if right_prompt.is_some() {
+            anchor.right_prompt = right_prompt;
+        }
 
         // Extract the whole line, not merely the part before the cursor.
-        let mut cmd = String::new();
-        if pr == last_row {
-            cmd.push_str(&row_text(screen, pr, pc, cols));
-        } else {
-            cmd.push_str(&row_text(screen, pr, pc, cols));
-            for r in (pr + 1)..last_row {
-                cmd.push_str(&row_text(screen, r, 0, cols));
-            }
-            cmd.push_str(&row_text(screen, last_row, 0, cols));
+        let mut after = String::new();
+        for row in anchor.row..=last_row {
+            let start = if row == anchor.row { anchor.col } else { 0 };
+            let end = state
+                .right_prompt_col
+                .unwrap_or_else(|| text_end(screen, row));
+            let split = match row.cmp(&cursor_row) {
+                std::cmp::Ordering::Less => end,
+                std::cmp::Ordering::Equal => cursor_col.clamp(start, end.max(start)),
+                std::cmp::Ordering::Greater => start,
+            };
+            let split = if state.cursor_in_command {
+                split
+            } else {
+                start
+            };
+            state.command.push_str(&row_text(screen, row, start, split));
+            after.push_str(&row_text(screen, row, split, end));
         }
-
-        // Characters between the anchor and the cursor. Counted in CHARS,
-        // not cells: a wide character spans two cells but is one character,
-        // and cursor_offset is compared against `cmd.chars().count()` below
-        // (#55). Mixing the units padded every CJK line with phantom
-        // characters taken from the row's blank padding.
-        let chars_between = |row: usize, start: usize, end: usize| -> usize {
-            row_char_count(screen, row, start, end.min(cols))
-        };
-        let cursor_row_us = cursor_row as usize;
-        let cursor_offset = if cursor_row_us == pr {
-            chars_between(pr, pc, cursor_col as usize)
-        } else {
-            chars_between(pr, pc, cols)
-                + ((pr + 1)..cursor_row_us)
-                    .map(|r| chars_between(r, 0, cols))
-                    .sum::<usize>()
-                + chars_between(cursor_row_us, 0, cursor_col as usize)
-        };
-
+        // Counted in characters, not cells: a wide character spans two cells,
+        // and one with combining marks holds several characters in one (#55,
+        // #266).
+        state.cursor_offset = state.command.chars().count();
+        state.before_cursor = format!("{}{}", state.continued, state.command);
         // The row is padded with blanks out to the last column. Trim them, but
-        // never past the cursor: a trailing space the user actually typed
-        // (`git `) is indistinguishable from padding except by cursor position.
-        let typed_len = cmd.trim_end_matches(' ').chars().count();
-        let keep = typed_len.max(cursor_offset);
-        self.state.command = cmd.chars().take(keep).collect();
-        self.state.cursor_offset = cursor_offset.min(self.state.command.chars().count());
+        // never before the cursor: a trailing space the user actually typed
+        // (`git `) is indistinguishable from padding except by position.
+        state.command.push_str(after.trim_end_matches(' '));
+    }
+}
+
+/// Do these lines open a here-document? `<<<` does not.
+fn in_here_document(lines: &str) -> bool {
+    lines
+        .split("<<<")
+        .any(|part| part.trim_start_matches('<').contains("<<"))
+}
+
+/// Find a prompt drawn at the right-hand edge of the command's row, such as
+/// zsh's `RPROMPT`, and return its first column and its text.
+///
+/// Counted as part of the command it kept the cursor from ever being at the
+/// end of it, so ghost text never showed (#261).
+fn right_prompt(screen: &vt100::Screen, anchor: &Anchor, cursor_col: u16) -> Option<(u16, String)> {
+    let cols = screen.size().1;
+    // Once seen it is recognized by its text, however close the command gets.
+    if let Some((col, text)) = &anchor.right_prompt
+        && *col > cursor_col
+        && row_text(screen, anchor.row, *col, cols) == *text
+    {
+        return Some((*col, text.clone()));
+    }
+    let blank = |col: &u16| {
+        screen
+            .cell(anchor.row, *col)
+            .is_none_or(|cell| cell.contents().trim().is_empty() && !cell.is_wide_continuation())
+    };
+    // It ends at the last column, or one before it as zsh leaves it.
+    let end = (cursor_col..cols).rev().find(|col| !blank(col))? + 1;
+    if end + 1 < cols {
+        return None;
+    }
+    let mut col = cursor_col;
+    while col < end {
+        let gap = (col..end).take_while(blank).count();
+        if gap >= RIGHT_PROMPT_GAP {
+            let start = col + gap as u16;
+            return Some((start, row_text(screen, anchor.row, start, cols)));
+        }
+        col += gap as u16 + 1;
+    }
+    None
+}
+
+/// The contents of a screen, as bytes that draw them again at another width.
+struct Replay<const N: usize> {
+    bytes: Vec<u8>,
+    /// How many rows drawing them takes, however many the screen has.
+    rows: usize,
+    /// The cursor's new position, unless drawing already ends there.
+    cursor: Option<(usize, u16)>,
+    /// Where the positions passed in have moved to.
+    marks: [Option<(usize, u16)>; N],
+}
+
+impl<const N: usize> Replay<N> {
+    /// `shift` adds blank rows at the top, or leaves rows out when negative.
+    fn new(screen: &vt100::Screen, cols: u16, shift: i32, marks: [Option<(u16, u16)>; N]) -> Self {
+        let old_rows = screen.size().0;
+        // A position past the end of a wrapped row is the start of the next.
+        let settle = |(row, col): (u16, u16)| {
+            if col >= text_end(screen, row) && wraps(screen, row) {
+                (row + 1, 0)
+            } else {
+                (row, col)
+            }
+        };
+        let marks = marks.map(|mark| mark.map(settle));
+        let cursor = settle(screen.cursor_position());
+        let mut moved = [None; N];
+        let mut moved_cursor = None;
+        let last = (0..old_rows)
+            .rev()
+            .find(|&row| row <= cursor.0 || used_cols(screen, row) > 0)
+            .unwrap_or(0);
+        let first = u16::try_from(-shift).unwrap_or(0).min(last);
+        let blank_rows = usize::try_from(shift).unwrap_or(0);
+        let mut bytes = b"\r\n".repeat(blank_rows);
+        let mut style = None;
+        let mut at = (blank_rows, 0u16);
+        for row in first..=last {
+            if row > first && !wraps(screen, row - 1) {
+                bytes.extend_from_slice(b"\r\n");
+                at = (at.0 + 1, 0);
+            }
+            let end = if wraps(screen, row) && row < last {
+                text_end(screen, row)
+            } else {
+                // Blanks up to the cursor may have been typed.
+                marks
+                    .iter()
+                    .flatten()
+                    .chain([&cursor])
+                    .filter(|mark| mark.0 == row)
+                    .map(|mark| mark.1)
+                    .fold(used_cols(screen, row), u16::max)
+            };
+            for col in 0..=end {
+                let cell = screen.cell(row, col).filter(|_| col < end);
+                if cell.is_some_and(vt100::Cell::is_wide_continuation) {
+                    continue;
+                }
+                let width = match cell {
+                    Some(cell) if cell.is_wide() => 2,
+                    Some(_) => 1,
+                    None => 0,
+                };
+                if at.1 + width > cols {
+                    at = (at.0 + 1, 0);
+                }
+                let here = |mark: &(u16, u16)| {
+                    mark.0 == row && (mark.1 == col || (width == 2 && mark.1 == col + 1))
+                };
+                for (mark, moved) in marks.iter().zip(&mut moved) {
+                    if mark.as_ref().is_some_and(here) {
+                        *moved = Some(at);
+                    }
+                }
+                if here(&cursor) {
+                    moved_cursor = Some(at);
+                }
+                match cell {
+                    // Too narrow for a wide character at all.
+                    Some(_) if width > cols => bytes.push(b'?'),
+                    Some(cell) => write_cell(&mut bytes, &mut style, cell),
+                    None => {}
+                }
+                at.1 += width.min(cols);
+            }
+        }
+        if style.is_some() {
+            bytes.extend_from_slice(b"\x1b[0m");
+        }
+        Self {
+            bytes,
+            rows: at.0 + 1,
+            cursor: Some(moved_cursor.unwrap_or((0, 0))).filter(|cursor| *cursor != at),
+            marks: moved,
+        }
     }
 }
 
@@ -476,7 +914,7 @@ impl TermTracker {
 /// through rows that wrap into their successor.
 fn logical_line_start(screen: &vt100::Screen, row: u16) -> u16 {
     let mut first = row;
-    while first > 0 && screen.row_wrapped(first - 1) {
+    while first > 0 && wraps(screen, first - 1) {
         first -= 1;
     }
     first
@@ -485,25 +923,38 @@ fn logical_line_start(screen: &vt100::Screen, row: u16) -> u16 {
 /// Last screen row of the logical line beginning at `row`.
 fn logical_line_end(screen: &vt100::Screen, row: u16, rows: u16) -> u16 {
     let mut last = row;
-    while last + 1 < rows && screen.row_wrapped(last) {
+    while last + 1 < rows && wraps(screen, last) {
         last += 1;
     }
     last
 }
 
-/// Number of visible characters in `row[start_col..end_col]` — wide-char
-/// continuation cells count as zero, matching how `row_text` renders them.
-fn row_char_count(screen: &vt100::Screen, row: usize, start_col: usize, end_col: usize) -> usize {
-    let mut n = 0;
-    let max_col = end_col.min(screen.size().1 as usize);
-    for col in start_col..max_col {
-        if let Some(cell) = screen.cell(row as u16, col as u16)
-            && !cell.is_wide_continuation()
-        {
-            n += 1;
-        }
-    }
-    n
+/// Does this row's line go on in the next row?
+///
+/// The emulator records that only when the last column was full. A wide
+/// character that did not fit there leaves it empty and starts the next row,
+/// so a command wrapped at one used to be cut in two.
+fn wraps(screen: &vt100::Screen, row: u16) -> bool {
+    screen.row_wrapped(row) || wide_gap(screen, row)
+}
+
+/// Is the last column of this row empty because a wide character moved on?
+fn wide_gap(screen: &vt100::Screen, row: u16) -> bool {
+    let cols = screen.size().1;
+    let filled = |col: u16| {
+        screen
+            .cell(row, col)
+            .is_some_and(|cell| cell.has_contents() || cell.is_wide_continuation())
+    };
+    cols >= 2
+        && !filled(cols - 1)
+        && filled(cols - 2)
+        && screen.cell(row + 1, 0).is_some_and(vt100::Cell::is_wide)
+}
+
+/// Where the text of a row ends that goes on in the next one.
+fn text_end(screen: &vt100::Screen, row: u16) -> u16 {
+    screen.size().1 - u16::from(wide_gap(screen, row))
 }
 
 type CellStyle = (vt100::Color, vt100::Color, bool, bool, bool, bool, bool);
@@ -548,37 +999,44 @@ fn write_sgr(out: &mut Vec<u8>, style: CellStyle) {
     out.push(b'm');
 }
 
-fn row_ansi(screen: &vt100::Screen, row: u16) -> Vec<u8> {
-    let cols = screen.size().1;
+/// Append one cell, switching to its style if that differs from `style`.
+fn write_cell(out: &mut Vec<u8>, style: &mut Option<CellStyle>, cell: &vt100::Cell) {
+    let this = cell_style(cell);
+    if *style != Some(this) {
+        write_sgr(out, this);
+        *style = Some(this);
+    }
+    if cell.has_contents() {
+        out.extend_from_slice(cell.contents().as_bytes());
+    } else {
+        out.push(b' ');
+    }
+}
+
+/// Columns up to and including the last visible cell of a row.
+fn used_cols(screen: &vt100::Screen, row: u16) -> u16 {
     let shown = |cell: &vt100::Cell| {
         cell.has_contents()
             || cell.bgcolor() != vt100::Color::Default
             || cell.inverse()
             || cell.underline()
     };
-    // Cells past the last visible one are already blank after `ESC[2K`.
-    let end = (0..cols)
+    (0..screen.size().1)
         .rev()
         .find(|&col| screen.cell(row, col).is_some_and(shown))
-        .map_or(0, |col| col + 1);
+        .map_or(0, |col| col + 1)
+}
+
+fn row_ansi(screen: &vt100::Screen, row: u16) -> Vec<u8> {
     let mut out = Vec::new();
     let mut style = None;
-    for col in 0..end {
+    // Cells past the last visible one are already blank after `ESC[2K`.
+    for col in 0..used_cols(screen, row) {
         let Some(cell) = screen.cell(row, col) else {
             break;
         };
-        if cell.is_wide_continuation() {
-            continue;
-        }
-        let this = cell_style(cell);
-        if style != Some(this) {
-            write_sgr(&mut out, this);
-            style = Some(this);
-        }
-        if cell.has_contents() {
-            out.extend_from_slice(cell.contents().as_bytes());
-        } else {
-            out.push(b' ');
+        if !cell.is_wide_continuation() {
+            write_cell(&mut out, &mut style, cell);
         }
     }
     if style.is_some() {
@@ -587,28 +1045,18 @@ fn row_ansi(screen: &vt100::Screen, row: u16) -> Vec<u8> {
     out
 }
 
-fn row_text(screen: &vt100::Screen, row: usize, start_col: usize, end_col: usize) -> String {
+fn row_text(screen: &vt100::Screen, row: u16, start_col: u16, end_col: u16) -> String {
     let mut s = String::new();
-    let max_col = end_col.min(screen.size().1 as usize);
-    for col in start_col..max_col {
-        if let Some(cell) = screen.cell(row as u16, col as u16) {
+    for col in start_col..end_col.min(screen.size().1) {
+        match screen.cell(row, col) {
             // A wide (double-width) character occupies its own cell plus a
             // continuation cell whose contents are empty. Turning that
-            // continuation cell into a space (as an earlier version did via
-            // the empty check below) inserts one phantom space per wide
-            // character, corrupting the tracked CJK command line so no
-            // suggestion ever matches (#55).
-            if cell.is_wide_continuation() {
-                continue;
-            }
-            let contents = cell.contents();
-            if contents.is_empty() {
-                s.push(' ');
-            } else {
-                s.push_str(contents);
-            }
-        } else {
-            s.push(' ');
+            // continuation cell into a space (as an earlier version did)
+            // inserts one phantom space per wide character, corrupting the
+            // tracked CJK command line so no suggestion ever matches (#55).
+            Some(cell) if cell.is_wide_continuation() => {}
+            Some(cell) if cell.has_contents() => s.push_str(cell.contents()),
+            _ => s.push(' '),
         }
     }
     s
@@ -663,6 +1111,41 @@ fn open_byte_dump(setting: Option<&std::ffi::OsStr>) -> Option<std::fs::File> {
 mod tests {
     use super::*;
     use crate::ansi::IsEvent;
+
+    /// A tracker for output whose markers can precede the paint.
+    fn conpty(rows: u16, cols: u16) -> TermTracker {
+        let mut tracker = TermTracker::new(rows, cols);
+        tracker.markers_before_paint = true;
+        tracker
+    }
+
+    /// A tracker on a Unix PTY, whatever the host.
+    fn unix(rows: u16, cols: u16) -> TermTracker {
+        let mut tracker = TermTracker::new(rows, cols);
+        tracker.markers_before_paint = false;
+        tracker
+    }
+
+    /// Feed raw output, markers included.
+    fn wire(tracker: &mut TermTracker, output: &str) {
+        let (bytes, events) = crate::ansi::Scanner::new().scan_ordered(output.as_bytes());
+        tracker.feed_ordered(&bytes, &events);
+    }
+
+    const PS: &str = "\x1b]6973;PS\x07";
+    const PE: &str = "\x1b]6973;PE\x07";
+    const PC: &str = "\x1b]6973;PC\x07";
+
+    fn screen_text(tracker: &TermTracker) -> Vec<String> {
+        let screen = tracker.parser.screen();
+        (0..tracker.rows)
+            .map(|row| {
+                row_text(screen, row, 0, tracker.cols)
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
 
     #[test]
     fn terminal_app_remains_active_until_the_next_integrated_prompt() {
@@ -727,7 +1210,7 @@ mod tests {
 
         // ConPTY ordering: markers first, paint later. Until the paint
         // arrives the deferred PromptEnd is the anchor in waiting.
-        let mut deferred = TermTracker::new(24, 80);
+        let mut deferred = conpty(24, 80);
         deferred.feed(b"", &[IsEvent::PromptStart, IsEvent::PromptEnd]);
         assert!(deferred.wants_fallback_anchor());
     }
@@ -780,7 +1263,7 @@ mod tests {
         tracker.feed(b"git", &[]);
         assert_eq!(tracker.state().command, "git");
         // ConPTY control: markers before any paint still defer to paint.
-        let mut tracker = TermTracker::new(24, 80);
+        let mut tracker = conpty(24, 80);
         tracker.feed(b"", &[IsEvent::PromptStart, IsEvent::PromptEnd]);
         tracker.feed(b"$ ", &[]);
         tracker.feed(b"git", &[]);
@@ -816,7 +1299,7 @@ mod tests {
     fn ordered_markers_preserve_conpty_deferred_paint() {
         for coalesced_paint in [false, true] {
             let mut scanner = crate::ansi::Scanner::new();
-            let mut tracker = TermTracker::new(24, 80);
+            let mut tracker = conpty(24, 80);
             let wire = if coalesced_paint {
                 b"\x1b]6973;PS\x07\x1b]6973;PE\x07$ ".as_slice()
             } else {
@@ -1008,5 +1491,367 @@ mod tests {
         tracker.feed(b"\r\nroot output\r\nroot# ", &[]);
         assert!(!tracker.has_prompt_anchor());
         assert_eq!(tracker.state().command, "");
+    }
+
+    /// #160: prompt paint and the echo of typeahead in one read.
+    #[test]
+    fn typeahead_painted_with_the_prompt_is_the_command() {
+        for (typed, echo, command) in [
+            ("git", "git", "git"),
+            // Only part of it has been echoed so far.
+            ("git", "g", "g"),
+            ("git\x7f\x7fo", "go", "go"),
+            ("ls\rgit", "git", "git"),
+            ("\x1b[Agit", "", ""),
+            ("", "", ""),
+        ] {
+            let mut tracker = conpty(24, 80);
+            tracker.feed(b"", &[IsEvent::PromptStart, IsEvent::PromptEnd]);
+            for key in typed.split_inclusive('\r') {
+                tracker.note_input(key.as_bytes());
+            }
+            tracker.feed(format!("$ {echo}").as_bytes(), &[]);
+            assert_eq!(tracker.state().command, command, "{typed:?}");
+            tracker.feed(b"x", &[]);
+            assert_eq!(tracker.state().command, format!("{command}x"), "{typed:?}");
+        }
+    }
+
+    /// #160 on Unix: zsh reports both markers once its prompt is painted, so
+    /// nothing is left to wait for. Waiting lost the first character.
+    #[test]
+    fn markers_after_the_paint_anchor_at_once() {
+        let mut tracker = unix(24, 80);
+        wire(&mut tracker, &format!("$ {PS}{PE}"));
+        assert!(tracker.has_prompt_anchor());
+        wire(&mut tracker, "g");
+        assert_eq!(tracker.state().command, "g");
+    }
+
+    /// #161: the lines of a continued command are completed as one.
+    #[test]
+    fn continuation_prompts_continue_the_command() {
+        for (first, second, before) in [
+            ("for f in *; do", "git ch", "for f in *; do\ngit ch"),
+            ("echo 'a", "b", "echo 'a\nb"),
+            ("git commit \\", "--am", "git commit --am"),
+            ("echo a\\\\", "b", "echo a\\\\\nb"),
+        ] {
+            // At the bottom of the screen Enter also scrolls.
+            for rows in [24, 3] {
+                let output = format!("\r\n\r\n{PS}$ {PE}{first}\r\n{PC}> {PE}{second}");
+                let mut whole = unix(rows, 40);
+                wire(&mut whole, &output);
+                let mut bytewise = unix(rows, 40);
+                let mut scanner = crate::ansi::Scanner::new();
+                for byte in output.as_bytes() {
+                    let (bytes, events) = scanner.scan_ordered(std::slice::from_ref(byte));
+                    bytewise.feed_ordered(&bytes, &events);
+                }
+                for mut tracker in [whole, bytewise] {
+                    assert_eq!(tracker.command_before_cursor(), before);
+                    assert_eq!(tracker.state().command, second);
+                    assert!(tracker.cursor_at_command_end());
+                    // The next command starts afresh.
+                    wire(&mut tracker, &format!("\r\nout\r\n{PS}$ {PE}ls"));
+                    assert_eq!(tracker.command_before_cursor(), "ls");
+                }
+            }
+        }
+    }
+
+    /// #161: moving the cursor above the command line is not scrolling.
+    #[test]
+    fn cursor_above_the_command_leaves_it_alone() {
+        let mut tracker = unix(24, 80);
+        wire(&mut tracker, &format!("prev line\r\n{PS}$ {PE}git status"));
+        wire(&mut tracker, "\x1b[A");
+        assert_eq!(tracker.state().command, "git status");
+        assert_eq!(tracker.command_before_cursor(), "");
+        assert!(!tracker.cursor_at_command_end());
+        assert!(!tracker.cursor_in_command());
+        wire(&mut tracker, "\x1b[B");
+        assert_eq!(tracker.command_before_cursor(), "git status");
+        assert!(tracker.cursor_at_command_end());
+    }
+
+    /// zsh lists completions below the line and clears the screen without
+    /// drawing a new prompt; both reads can end while it is elsewhere.
+    #[test]
+    fn command_is_found_again_where_the_shell_put_it() {
+        let mut tracker = unix(12, 40);
+        wire(&mut tracker, &format!("a\r\nb\r\n{PS}$ {PE}git "));
+        wire(&mut tracker, "\r\nadd  branch");
+        assert!(!tracker.has_prompt_anchor());
+        assert_eq!(tracker.state().command, "");
+        wire(&mut tracker, "\x1b[A\x1b[5D");
+        assert_eq!(tracker.state().command, "git ");
+        assert_eq!(tracker.command_before_cursor(), "git ");
+        // Ctrl-L.
+        wire(&mut tracker, "\x1b[H\x1b[2J$ git ");
+        assert_eq!(tracker.command_before_cursor(), "git ");
+        assert_eq!(tracker.popup_region().1, 0);
+        // A program that clears the screen shows no prompt of ours.
+        wire(&mut tracker, "\r\n");
+        wire(&mut tracker, "\x1b[H\x1b[2Jtop - 12:00");
+        assert!(!tracker.has_prompt_anchor());
+    }
+
+    /// Enter on the last row scrolls, so the cursor stays on that row while
+    /// the prompt moves up. The next line is a program's, not a command.
+    #[test]
+    fn enter_on_the_last_row_leaves_the_command() {
+        let mut tracker = unix(4, 40);
+        wire(&mut tracker, &format!("a\r\nb\r\nc\r\n{PS}$ {PE}cat"));
+        assert_eq!(tracker.state().command, "cat");
+        wire(&mut tracker, "\r\n");
+        assert!(!tracker.has_prompt_anchor());
+        wire(&mut tracker, "some input");
+        assert_eq!(tracker.state().command, "");
+    }
+
+    /// #162, #262, #263: after any resize the screen is what it would have
+    /// been at that size from the start, and the command is still tracked.
+    #[test]
+    fn resized_screen_equals_one_drawn_at_that_size() {
+        let lines = ["an older line of output", "你好 wide 世界 text", "", "last"];
+        for command in ["git status", "git add 你好世界.txt && echo done ", ""] {
+            let output = format!(
+                "{}\r\n{PS}verylongprompt$ {PE}{command}",
+                lines.join("\r\n")
+            );
+            for (rows, cols) in [(24, 80), (6, 30), (12, 9)] {
+                for (new_rows, new_cols) in [(24, 80), (24, 10), (5, 17), (9, 7), (30, 16), (4, 3)]
+                {
+                    let mut tracker = unix(rows, cols);
+                    wire(&mut tracker, &output);
+                    tracker.resize(new_rows, new_cols);
+                    let mut fresh = unix(new_rows, new_cols);
+                    wire(&mut fresh, &output);
+                    let case = format!("{command:?} {rows}x{cols} to {new_rows}x{new_cols}");
+                    // Rows that had already scrolled away cannot come back.
+                    let (got, want) = (screen_text(&tracker), screen_text(&fresh));
+                    let used = |rows: &[String]| rows.iter().rposition(|r| !r.is_empty());
+                    let (got, want) = (
+                        &got[..=used(&got).unwrap_or(0)],
+                        &want[..=used(&want).unwrap_or(0)],
+                    );
+                    let kept = got.len().min(want.len());
+                    if rows == 24 {
+                        assert_eq!(got, want, "{case}");
+                    }
+                    assert_eq!(
+                        got[got.len() - kept + 1..],
+                        want[want.len() - kept + 1..],
+                        "{case}"
+                    );
+                    if fresh.has_prompt_anchor() && rows == 24 {
+                        assert_eq!(tracker.state().command, command, "{case}");
+                        assert_eq!(tracker.command_before_cursor(), command, "{case}");
+                        assert_eq!(
+                            tracker.state().cursor_row,
+                            fresh.state().cursor_row,
+                            "{case}"
+                        );
+                        assert_eq!(
+                            tracker.state().cursor_col,
+                            fresh.state().cursor_col,
+                            "{case}"
+                        );
+                        assert_eq!(tracker.popup_region(), fresh.popup_region(), "{case}");
+                    }
+                    // The emulator's own resize left half a character behind,
+                    // and this then panicked.
+                    wire(&mut tracker, "x\x1b[K\x1b[1;1H\x1b[2K");
+                    for row in 1..=new_rows {
+                        wire(&mut tracker, &format!("\x1b[{row};{new_cols}Hy\x1b[K"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_keeps_a_cursor_inside_the_command() {
+        let mut tracker = unix(24, 80);
+        wire(
+            &mut tracker,
+            &format!("{PS}$ {PE}git commit --amend\x1b[8D"),
+        );
+        for cols in [12, 9, 80, 5, 40] {
+            tracker.resize(24, cols);
+            assert_eq!(tracker.state().command, "git commit --amend", "{cols}");
+            assert_eq!(tracker.command_before_cursor(), "git commit", "{cols}");
+        }
+        wire(&mut tracker, "X");
+        assert_eq!(tracker.command_before_cursor(), "git commitX");
+    }
+
+    /// Full-screen programs redraw themselves; the main screen behind them
+    /// has to come back whole.
+    #[test]
+    fn resize_behind_a_full_screen_program_keeps_the_main_screen() {
+        let mut tracker = unix(10, 40);
+        wire(
+            &mut tracker,
+            &format!("你好 output\r\n{PS}$ {PE}vim\r\n\x1b[?1049h你好你好"),
+        );
+        tracker.resize(8, 7);
+        assert!(tracker.terminal_app_active());
+        wire(&mut tracker, "\x1b[H\x1b[2J你好\x1b[1;7Hx\x1b[K\x1b[?1049l");
+        assert_eq!(screen_text(&tracker)[..3], ["你好 ou", "tput", "$ vim"]);
+        wire(&mut tracker, &format!("{PS}$ {PE}git"));
+        assert!(!tracker.terminal_app_active());
+        assert_eq!(tracker.state().command, "git");
+    }
+
+    /// #263: the terminal says where its cursor is, and the tracker follows.
+    #[test]
+    fn shifting_rows_moves_prompt_and_output_together() {
+        let mut tracker = unix(6, 40);
+        wire(
+            &mut tracker,
+            &format!("one\r\ntwo\r\n{PS}first\r\n$ {PE}git ch"),
+        );
+        tracker.resize(12, 40);
+        assert_eq!(tracker.popup_region(), (2, 3));
+        // Growing pulled five rows out of the scrollback.
+        tracker.shift_rows(5);
+        assert_eq!(tracker.popup_region(), (7, 8));
+        assert_eq!(tracker.state().cursor_row, 8);
+        assert_eq!(tracker.command_before_cursor(), "git ch");
+        assert_eq!(
+            screen_text(&tracker)[5..9],
+            ["one", "two", "first", "$ git ch"]
+        );
+        tracker.shift_rows(-6);
+        assert_eq!(tracker.popup_region(), (1, 2));
+        assert_eq!(screen_text(&tracker)[..3], ["two", "first", "$ git ch"]);
+        wire(&mut tracker, "e");
+        assert_eq!(tracker.command_before_cursor(), "git che");
+    }
+
+    /// #261: zsh's RPROMPT and fish's right prompt are not the command.
+    #[test]
+    fn right_hand_prompt_is_not_part_of_the_command() {
+        let mut tracker = unix(24, 40);
+        // zsh stops one column short of the edge, fish does not.
+        for (edge, right) in [(39, "main 12:30"), (40, "main 12:30"), (39, "世界")] {
+            let width = unicode_width::UnicodeWidthStr::width(right);
+            let start = edge - width;
+            wire(
+                &mut tracker,
+                &format!("\r\n{PS}$ {PE}\x1b7\x1b[{}G{right}\x1b8", start + 1),
+            );
+            for typed in ["", "g", "gi", "git", "git "] {
+                if let Some(ch) = typed.chars().last() {
+                    wire(&mut tracker, &ch.to_string());
+                }
+                assert_eq!(tracker.state().command, typed, "{right}");
+                assert!(tracker.cursor_at_command_end(), "{right} {typed:?}");
+                assert_eq!(
+                    tracker.room_before_right_prompt(),
+                    Some(start - 2 - typed.len() - 1),
+                    "{right} {typed:?}"
+                );
+            }
+            // Still told apart when the command is right next to it.
+            let rest = "x".repeat(start - 2 - 4 - 1);
+            wire(&mut tracker, &rest);
+            assert_eq!(tracker.state().command, format!("git {rest}"));
+            assert_eq!(tracker.room_before_right_prompt(), Some(0));
+            // With the cursor back in the command, what follows is still text.
+            wire(&mut tracker, "\x1b[3D");
+            assert_eq!(tracker.state().command, format!("git {rest}"));
+            assert!(!tracker.cursor_at_command_end());
+        }
+        // Text that merely has a gap in it is not a prompt.
+        wire(&mut tracker, &format!("\r\n{PS}$ {PE}echo a      b\x1b[8D"));
+        assert_eq!(tracker.state().command, "echo a      b");
+        assert_eq!(tracker.room_before_right_prompt(), None);
+    }
+
+    /// #266: several characters can share a cell.
+    #[test]
+    fn combining_characters_are_counted_as_characters() {
+        for text in [
+            "cat e\u{301}te\u{301}",
+            "rm ❤\u{fe0f}.txt",
+            "ls 👨\u{200d}👩\u{200d}👧 ",
+        ] {
+            let mut tracker = unix(24, 80);
+            wire(&mut tracker, &format!("{PS}$ {PE}{text}"));
+            assert_eq!(tracker.command_before_cursor(), text);
+            assert_eq!(tracker.state().cursor_offset, text.chars().count());
+            assert!(tracker.cursor_at_command_end());
+            wire(&mut tracker, "x\x1b[D");
+            assert_eq!(tracker.state().command, format!("{text}x"));
+            assert_eq!(tracker.command_before_cursor(), text);
+        }
+    }
+
+    /// #272: counts beyond the screen size do no extra work, wherever a read
+    /// boundary falls.
+    #[test]
+    fn huge_counts_are_limited_to_the_screen() {
+        let started = std::time::Instant::now();
+        for (huge, plain) in [
+            ("\x1b[65535@", "\x1b[20@"),
+            ("\x1b[99999999999L", "\x1b[8L"),
+            ("\x1b[65535T", "\x1b[8T"),
+            ("\x1b[3@", "\x1b[3@"),
+            ("\x1b[5;65535@", "\x1b[5@"),
+            ("\x1b]0;[65535@\x07", ""),
+        ] {
+            let paint = |sequence: &str, split: usize| {
+                let mut tracker = unix(8, 20);
+                let output = format!("{sequence}end");
+                for read in [
+                    "one\r\ntwo\r\nthree\x1b[2;2H",
+                    &output[..split],
+                    &output[split..],
+                ] {
+                    tracker.feed(read.as_bytes(), &[]);
+                }
+                screen_text(&tracker)
+            };
+            for split in 0..=huge.len() {
+                assert_eq!(paint(huge, split), paint(plain, 0), "{huge:?} at {split}");
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    /// #262: whatever the emulator chokes on, the session goes on.
+    #[test]
+    fn emulator_panic_costs_one_line_only() {
+        let mut tracker = unix(5, 10);
+        wire(&mut tracker, &format!("{PS}$ {PE}git"));
+        // A wide character on a screen one column wide.
+        tracker.cols = 1;
+        tracker.parser = vt100::Parser::new(5, 1, 0);
+        wire(&mut tracker, "你你");
+        assert!(!emulating());
+        assert!(!tracker.has_prompt_anchor());
+        tracker.resize(5, 10);
+        wire(&mut tracker, &format!("\r\n{PS}$ {PE}git"));
+        assert_eq!(tracker.state().command, "git");
+    }
+
+    /// A wide character that does not fit in the last column moves to the
+    /// next row and leaves that column empty.
+    #[test]
+    fn command_wrapped_at_a_wide_character_is_one_line() {
+        for cols in 8..20 {
+            let mut tracker = unix(24, cols);
+            wire(&mut tracker, &format!("{PS}$ {PE}"));
+            let mut typed = String::new();
+            for ch in "git add 你好世界.txt 日本語 done".chars() {
+                typed.push(ch);
+                wire(&mut tracker, &ch.to_string());
+                assert_eq!(tracker.state().command, typed, "{cols} columns");
+                assert!(tracker.cursor_at_command_end(), "{cols} columns");
+            }
+        }
     }
 }

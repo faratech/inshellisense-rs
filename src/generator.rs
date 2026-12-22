@@ -2265,7 +2265,12 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             };
-            std::fs::remove_dir_all(dir).unwrap();
+            // The descendant keeps its working directory open until it has
+            // exited, which is a moment after it reports.
+            while let Err(error) = std::fs::remove_dir_all(&dir) {
+                assert!(Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
             assert!(
                 ready,
                 "descendant did not inherit the generator pipe before cancellation"

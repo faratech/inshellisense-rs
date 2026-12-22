@@ -47,12 +47,13 @@ impl Waker {
 }
 
 /// How long `poll` may sleep with nothing to do. Everything that changes the
-/// display wakes it explicitly; the timeout is a safety net. Windows still
-/// learns of a resize by polling, so it keeps a short one.
+/// display wakes it explicitly; the timeout is a safety net. On Windows a
+/// resize arrives as a console input event, but not where stdin is a pipe, so
+/// it keeps a shorter one.
 #[cfg(unix)]
 pub const IDLE_POLL_MS: i32 = 1000;
 #[cfg(windows)]
-pub const IDLE_POLL_MS: i32 = 50;
+pub const IDLE_POLL_MS: i32 = 250;
 
 /// Spawned PTY handle — wraps the platform-specific PTY resources.
 /// The main loop in pty.rs uses this trait to read/write/poll/resize
