@@ -919,7 +919,9 @@ pub fn run_wrapped(
     let mut worker_alive = true;
     let history_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    let mut pty_buf = vec![0u8; 64 * 1024];
+    // Written on in one piece, so no larger than a terminal takes without
+    // blocking: at 64 KiB bulk output took a third longer than at 16.
+    let mut pty_buf = vec![0u8; 16 * 1024];
     let mut stdin_buf = [0u8; 1024];
     let mut cursor_reports = CursorReports::default();
     // Resized behind a full-screen program: ask at the next prompt.
@@ -1053,6 +1055,14 @@ pub fn run_wrapped(
             let n = read_burst(&pty, &mut pty_buf);
             if n > 0 {
                 let (clean, osc_events) = ansi_scanner.scan_ordered(&pty_buf[..n]);
+                // With nothing drawn there is nothing to take off the screen
+                // first. The terminal can then work on this output while the
+                // tracker does.
+                let drawn = renderer.popup_visible() || renderer.ghost_visible();
+                if !drawn {
+                    out.write_all(&clean).ok();
+                    out.present();
+                }
                 // A new prompt means the previous command may have been
                 // appended to the shell's history file. Reload it so ghost
                 // text can suggest what the user just ran.
@@ -1078,7 +1088,7 @@ pub fn run_wrapped(
                     |tracker: &TermTracker| (tracker.state().cursor_row, tracker.popup_region());
                 let place_before = place(&tracker);
                 tracker.feed_ordered(&clean, &osc_events);
-                if !clean.is_empty() {
+                if drawn && !clean.is_empty() {
                     // The echo of a key leaves the popup where it is, to be
                     // replaced in one go once there is something new to show.
                     if !line_started && place(&tracker) == place_before && is_inline(&clean) {
@@ -1086,8 +1096,8 @@ pub fn run_wrapped(
                     } else {
                         renderer.clear(&mut out).ok();
                     }
+                    out.write_all(&clean).ok();
                 }
-                out.write_all(&clean).ok();
                 cursor_reports.saw_output(&clean);
                 let entered_terminal_app =
                     !was_terminal_app_active && tracker.terminal_app_active();

@@ -52,13 +52,140 @@ impl Drop for AttrListGuard {
     }
 }
 
+/// Reads a pipe on a thread of its own.
+///
+/// A pipe cannot be waited on. Its handle counts as signaled whether or not
+/// there is anything to read, so the event loop never slept: an idle session
+/// polled 400,000 times a second (#275). The thread blocks in `ReadFile` and
+/// raises an event, which can be waited on.
+struct Relay {
+    shared: std::sync::Arc<RelayShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct RelayShared {
+    state: std::sync::Mutex<RelayState>,
+    /// Bytes were taken out of a full buffer.
+    room: std::sync::Condvar,
+    /// Manual-reset event, set while there is something to report. Changed
+    /// only with `state` locked.
+    ready: HANDLE,
+}
+
+#[derive(Default)]
+struct RelayState {
+    bytes: std::collections::VecDeque<u8>,
+    ended: bool,
+    /// Nobody will read any more: do not wait for room.
+    abandoned: bool,
+}
+
+// SAFETY: an event handle may be used from any thread.
+unsafe impl Send for RelayShared {}
+unsafe impl Sync for RelayShared {}
+
+impl RelayShared {
+    fn state(&self) -> std::sync::MutexGuard<'_, RelayState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for RelayShared {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.ready) };
+    }
+}
+
+impl Relay {
+    /// Unread bytes at which reading pauses, so that a program writing faster
+    /// than the terminal can show it is slowed down instead.
+    const LIMIT: usize = 64 * 1024;
+
+    fn start(source: HANDLE) -> PtyResult<Self> {
+        let ready = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
+        if ready.is_null() {
+            return Err("CreateEventW failed".into());
+        }
+        let shared = std::sync::Arc::new(RelayShared {
+            state: Default::default(),
+            room: Default::default(),
+            ready,
+        });
+        let source = source as isize;
+        let relay = shared.clone();
+        let thread = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let mut n: u32 = 0;
+                let ok = unsafe {
+                    ReadFile(
+                        source as HANDLE,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut n,
+                        ptr::null_mut(),
+                    )
+                };
+                let mut state = relay.state();
+                state.bytes.extend(&buf[..n as usize]);
+                // Zero bytes without an error is an empty write, not the end.
+                state.ended = ok == 0;
+                unsafe { SetEvent(relay.ready) };
+                if state.ended {
+                    return;
+                }
+                while state.bytes.len() >= Self::LIMIT && !state.abandoned {
+                    state = relay.room.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                if state.abandoned {
+                    state.bytes.clear();
+                }
+            }
+        });
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Take what has arrived, without waiting. -1 once the pipe has ended.
+    fn read(&self, buf: &mut [u8]) -> isize {
+        let mut state = self.shared.state();
+        let n = buf.len().min(state.bytes.len());
+        for (to, from) in buf.iter_mut().zip(state.bytes.drain(..n)) {
+            *to = from;
+        }
+        // The end is reported by a read of its own, once.
+        if state.bytes.is_empty() && !(state.ended && n > 0) {
+            unsafe { ResetEvent(self.shared.ready) };
+        }
+        self.shared.room.notify_one();
+        if n == 0 && state.ended {
+            -1
+        } else {
+            n as isize
+        }
+    }
+
+    /// Keep reading, but for nobody.
+    fn abandon(&self) {
+        self.shared.state().abandoned = true;
+        self.shared.room.notify_one();
+    }
+}
+
 pub struct WindowsPty {
     hpc: HPCON,
     child_process: HANDLE,
     child_thread: HANDLE,
     pty_input_write: HANDLE,
     pty_output_read: HANDLE,
+    output: Relay,
+    /// The child has been waited for, so its handle stays signaled.
+    exited: std::cell::Cell<bool>,
     stdin_handle: HANDLE,
+    /// Set when stdin is a pipe.
+    stdin_relay: Option<Relay>,
     /// How stdin must be read — console events, a byte relay, or nothing (#50).
     stdin_kind: StdinKind,
     /// Set once the byte relay hits EOF/error so poll stops signaling it.
@@ -235,6 +362,10 @@ impl WindowsPty {
 
             let stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
             let stdin_kind = classify_stdin(stdin_handle);
+            let stdin_relay = match stdin_kind {
+                StdinKind::Pipe => Some(Relay::start(stdin_handle)?),
+                _ => None,
+            };
             let wake_event = CreateEventW(ptr::null(), FALSE, FALSE, ptr::null());
             let waker = if wake_event.is_null() {
                 Waker::noop()
@@ -252,7 +383,10 @@ impl WindowsPty {
                 child_thread: pi.hThread,
                 pty_input_write,
                 pty_output_read,
+                output: Relay::start(pty_output_read)?,
+                exited: std::cell::Cell::new(false),
                 stdin_handle,
+                stdin_relay,
                 stdin_kind,
                 stdin_eof: std::cell::Cell::new(false),
                 pending_surrogate: std::cell::Cell::new(0),
@@ -269,27 +403,13 @@ impl WindowsPty {
             if self.stdin_eof.get() {
                 return -1;
             }
-            if self.stdin_kind == StdinKind::Pipe {
-                // Pipes signal readiness even without data, so a plain
-                // blocking ReadFile could stall the whole event loop waiting
-                // for keystrokes that have not arrived yet.
-                let mut avail: u32 = 0;
-                if PeekNamedPipe(
-                    self.stdin_handle,
-                    ptr::null_mut(),
-                    0,
-                    ptr::null_mut(),
-                    &mut avail,
-                    ptr::null_mut(),
-                ) == 0
-                {
+            if let Some(relay) = &self.stdin_relay {
+                let n = relay.read(buf);
+                if n < 0 {
                     // Broken pipe — nothing more will ever arrive.
                     self.stdin_eof.set(true);
-                    return -1;
                 }
-                if avail == 0 {
-                    return 0;
-                }
+                return n;
             }
             let mut read: u32 = 0;
             let ok = ReadFile(
@@ -455,6 +575,7 @@ impl PtyHandle for WindowsPty {
             if result == WAIT_OBJECT_0 {
                 let mut exit_code: u32 = 0;
                 GetExitCodeProcess(self.child_process, &mut exit_code);
+                self.exited.set(true);
                 Some(exit_code as i32)
             } else {
                 None
@@ -463,98 +584,56 @@ impl PtyHandle for WindowsPty {
     }
 
     fn poll(&self, timeout_ms: i32) -> (bool, bool) {
-        unsafe {
-            // WaitForMultipleObjects with bWaitAll=FALSE only reports the
-            // lowest-index signaled handle. Probe the other handle with a
-            // zero-timeout WaitForSingleObject so both are reported.
-            //
-            // Console input handles are signaled when ANY event (key,
-            // mouse, focus, resize) is queued — read_stdin() filters for
-            // key-down events via ReadConsoleInputW.
-            //
-            // stdin that cannot be read (no handle, or a relayed stream that
-            // hit EOF/error) stays out of the wait set: an invalid handle
-            // makes the whole wait fail instantly and forever, starving PTY
-            // reads until the screen freezes, and a spent file/device handle
-            // is signaled permanently, which spun one core at 100% (#50).
-            let stdin_pollable = self.stdin_kind.pollable(self.stdin_eof.get());
-            let pty_now = || WaitForSingleObject(self.pty_output_read, 0) == WAIT_OBJECT_0;
-            let stdin_now =
-                || stdin_pollable && WaitForSingleObject(self.stdin_handle, 0) == WAIT_OBJECT_0;
-            // The wake event goes last; a null one is left out.
-            let mut handles = vec![self.pty_output_read];
-            if stdin_pollable {
-                handles.push(self.stdin_handle);
-            }
-            if !self.wake_event.is_null() {
-                handles.push(self.wake_event);
-            }
-            let result = WaitForMultipleObjects(
+        // Console input handles are signaled when ANY event (key, mouse,
+        // focus, resize) is queued — read_stdin() filters for key-down events
+        // via ReadConsoleInputW.
+        //
+        // stdin that cannot be read (no handle, or a relayed stream that
+        // hit EOF/error) stays out of the wait set: an invalid handle
+        // makes the whole wait fail instantly and forever, starving PTY
+        // reads until the screen freezes, and a spent file/device handle
+        // is signaled permanently, which spun one core at 100% (#50).
+        let output = self.output.shared.ready;
+        let stdin =
+            self.stdin_kind
+                .pollable(self.stdin_eof.get())
+                .then(|| match &self.stdin_relay {
+                    Some(relay) => relay.shared.ready,
+                    None => self.stdin_handle,
+                });
+        let mut handles = vec![output];
+        handles.extend(stdin);
+        // Finished suggestions, and the shell's exit, end the wait too.
+        if !self.wake_event.is_null() {
+            handles.push(self.wake_event);
+        }
+        if !self.exited.get() {
+            handles.push(self.child_process);
+        }
+        let signaled =
+            |handle, timeout| unsafe { WaitForSingleObject(handle, timeout) == WAIT_OBJECT_0 };
+        let result = unsafe {
+            WaitForMultipleObjects(
                 handles.len() as u32,
                 handles.as_ptr(),
                 FALSE,
                 timeout_ms as u32,
-            );
-            match result {
-                WAIT_OBJECT_0 => (true, stdin_now()),
-                v if stdin_pollable && v == WAIT_OBJECT_0 + 1 => (pty_now(), true),
-                // The wake event: report whatever else is ready too.
-                v if v > WAIT_OBJECT_0 && v < WAIT_OBJECT_0 + handles.len() as u32 => {
-                    (pty_now(), stdin_now())
-                }
-                // A failing wait must degrade rather than wedge or busy-spin:
-                // fall back to waiting on the PTY alone so output keeps
-                // flowing (#50). Anything else is WAIT_TIMEOUT.
-                WAIT_FAILED => {
-                    let pty_ready = WaitForSingleObject(self.pty_output_read, timeout_ms as u32)
-                        == WAIT_OBJECT_0;
-                    if !pty_ready {
-                        // Both handles are unusable; this arm would otherwise
-                        // return instantly forever. Pause so the loop does
-                        // not burn a core while the exit path catches up.
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            timeout_ms.clamp(1, 50) as u64,
-                        ));
-                    }
-                    (pty_ready, false)
-                }
-                _ => (false, false),
-            }
+            )
+        };
+        if result == WAIT_FAILED {
+            // A failing wait must degrade rather than wedge or busy-spin:
+            // wait for the PTY alone so output keeps flowing (#50).
+            return (signaled(output, timeout_ms.max(1) as u32), false);
         }
+        // Only the first signaled handle is reported; look at both.
+        (
+            signaled(output, 0),
+            stdin.is_some_and(|handle| signaled(handle, 0)),
+        )
     }
 
     fn read_pty(&self, buf: &mut [u8]) -> isize {
-        unsafe {
-            // ConPTY signals the pipe handle even when no data is
-            // pending, so ReadFile after poll() can still block.
-            // Use PeekNamedPipe as a gate, but read the full buffer
-            // size (not just `avail`) so we get larger chunks and
-            // avoid splitting OSC 6973 sequences across reads.
-            let mut avail: u32 = 0;
-            if PeekNamedPipe(
-                self.pty_output_read,
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                &mut avail,
-                ptr::null_mut(),
-            ) == 0
-            {
-                return -1; // pipe broken
-            }
-            if avail == 0 {
-                return 0;
-            }
-            let mut read: u32 = 0;
-            let ok = ReadFile(
-                self.pty_output_read,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read,
-                ptr::null_mut(),
-            );
-            if ok == 0 { -1 } else { read as isize }
-        }
+        self.output.read(buf)
     }
 
     fn read_stdin(&self, buf: &mut [u8]) -> isize {
@@ -569,37 +648,14 @@ impl PtyHandle for WindowsPty {
         unsafe {
             // node-pty PR #415 two-thread shutdown: ClosePseudoConsole
             // emits a final frame on the output pipe and blocks until
-            // it's consumed. A drain thread must read concurrently.
-            //
-            // 1. Close input pipe (signals end of input).
-            // 2. Spawn drain thread on the output pipe.
-            // 3. Call ClosePseudoConsole on this thread — the drain
-            //    thread consumes the final frame so it can return.
-            // 4. Drain thread hits EOF and exits.
-            // 5. Close remaining handles.
+            // it's consumed. The relay thread reads it, then ends with the
+            // pipe.
             CloseHandle(self.pty_input_write);
-
-            let h_output = self.pty_output_read as isize;
-            let drain = std::thread::spawn(move || {
-                let h = h_output as HANDLE;
-                let mut buf = [0u8; 4096];
-                loop {
-                    let mut n: u32 = 0;
-                    let ok = ReadFile(
-                        h,
-                        buf.as_mut_ptr(),
-                        buf.len() as u32,
-                        &mut n,
-                        ptr::null_mut(),
-                    );
-                    if ok == 0 || n == 0 {
-                        break;
-                    }
-                }
-            });
-
+            self.output.abandon();
             ClosePseudoConsole(self.hpc);
-            let _ = drain.join();
+            if let Some(thread) = self.output.thread.take() {
+                let _ = thread.join();
+            }
 
             CloseHandle(self.pty_output_read);
             CloseHandle(self.child_process);
@@ -806,7 +862,7 @@ mod conpty_tests {
     /// #275: how often does an idle session wake up?
     #[test]
     fn idle_session_sleeps() {
-        let pty = spawn(&["cmd.exe", "/Q", "/K", "prompt $G"]);
+        let mut pty = spawn(&["cmd.exe", "/Q", "/K", "prompt $G"]);
         let mut seen = seen();
         assert!(
             seen.wait(&pty, |text| text.contains('>')),
@@ -830,7 +886,32 @@ mod conpty_tests {
             polls += 1;
         }
         eprintln!("idle: {polls} polls in a second, {pty_ready} of them for output");
-        assert!(polls < 60, "{polls} polls, {pty_ready} for output");
+        pty.close();
+        assert!(polls < 20, "{polls} polls, {pty_ready} for output");
+    }
+
+    /// The shell's exit ends the wait, and its last output is not lost.
+    #[test]
+    fn exit_is_noticed_at_once_and_output_is_complete() {
+        let script = "for /L %i in (1,1,3000) do @echo line %i";
+        let mut pty = spawn(&["cmd.exe", "/Q", "/C", script]);
+        let mut buf = vec![0; 4096];
+        let mut seen = seen();
+        let started = Instant::now();
+        while pty.try_wait().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(60));
+            if pty.poll(10_000).0 {
+                let n = pty.read_pty(&mut buf);
+                seen.screen.process(&buf[..n.max(0) as usize]);
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "waited for the timeout"
+        );
+        let complete = seen.wait(&pty, |text| text.contains("line 3000"));
+        pty.close();
+        assert!(complete, "{}", seen.text());
     }
 
     /// Which byte erases one character? ConPTY turns it into a key press.
@@ -845,7 +926,7 @@ mod conpty_tests {
             ("cmd", &["cmd.exe", "/Q", "/K", "prompt $G$S"][..], "> "),
         ] {
             for erase in ["\x7f", "\x08"] {
-                let pty = spawn(argv);
+                let mut pty = spawn(argv);
                 let mut seen = seen();
                 assert!(
                     seen.wait(&pty, |text| text.ends_with(prompt.trim_end())
@@ -866,10 +947,8 @@ mod conpty_tests {
                 seen.wait(&pty, |_| true);
                 let text = seen.text();
                 let one = text.contains("echo one twX");
-                eprintln!("{shell}: {erase:?} erased one character: {one}\n{text}");
-                if erase == "\x7f" {
-                    assert!(one, "{shell}: {text}");
-                }
+                pty.close();
+                assert_eq!(one, erase == "\x7f", "{shell} after {erase:?}: {text}");
             }
         }
     }
