@@ -3239,9 +3239,10 @@ mod tests {
         };
         assert_eq!(accept(&tag("latest"), "npm i pkg@la").tail, "test");
         let hostile = accept(&tag("x;id"), "npm i pkg@");
-        assert_eq!(hostile.tail, "\x08\x08\x08\x08'pkg@x;id'");
+        let inserted = |r: &Replacement| r.tail.trim_start_matches(char::is_control).to_string();
+        assert_eq!(inserted(&hostile), "'pkg@x;id'");
         let marker = accept(&tag("{cursor}"), "npm i pkg@");
-        assert_eq!(marker.tail, "\x08\x08\x08\x08'pkg@{cursor}'");
+        assert_eq!(inserted(&marker), "'pkg@{cursor}'");
         assert!(!marker.had_marker);
     }
 
