@@ -23,10 +23,11 @@ The binary is ~6.2 MB stripped (4.0 MB of that is the embedded spec bundle). CI 
   - `unix.rs` — POSIX implementation (forkpty, poll, termios). Linux + macOS.
   - `windows.rs` — ConPTY implementation (CreatePseudoConsole, WaitForMultipleObjects, SetConsoleMode). Windows 10+.
 - **`src/render/`** — Ghost text (`ghost.rs`), popup TUI (`popup.rs`), hybrid mode (`mod.rs`). All output via `&mut impl Write` — no owned stdout handles.
-- **`src/spec/`** — Fig spec model (`model.rs`), parser (`parser.rs`), resolver (`resolver.rs`), lazy-loading registry (`mod.rs`).
+- **`src/spec/`** — Fig spec model (`model.rs`), parser (`parser.rs`), resolver (`resolver.rs`), lazy-loading registry (`mod.rs`), checks of user specs (`validate.rs`).
 - **`src/suggest.rs`** — Suggestion engine. Consumes registry + history, returns ranked `Vec<Suggestion>`.
 - **`src/term.rs`** — Headless vt100 terminal tracker. Feeds PTY output through `vt100-ctt` parser to extract the current command text.
 - **`src/ansi.rs`** — OSC 6973 stream scanner (prompt-start/end/cwd markers).
+- **`src/notice.rs`** — Warnings about the user's files, held back while a session owns the terminal.
 - **`src/config.rs`** — TOML config loader. Reads `~/.inshellisenserc`, `~/.config/inshellisense/rc.toml`, and `~/.config/inshellisense-rs/rc.toml` (or the corresponding `%USERPROFILE%` / `%APPDATA%` paths on Windows). Accepts both camelCase and snake_case field names.
 - **`src/shell.rs`** — Shell enum (Bash, Zsh, Fish, Pwsh, Powershell, Xonsh, Nu, Cmd on Windows). Detection, spawn targets, init snippets.
 - **`src/coreutils.rs`** — Runtime detection of an installed [Coreutils for Windows](https://github.com/microsoft/coreutils) / uutils multi-call binary.
@@ -41,6 +42,13 @@ The binary is ~6.2 MB stripped (4.0 MB of that is the embedded spec bundle). CI 
 | Windows | ConPTY | WaitForMultipleObjects | SetConsoleMode | Field-tested (PowerShell + Git Bash in Windows Terminal) |
 
 Windows uses `windows-sys` crate (target-gated, zero impact on Linux/macOS). Supports Windows 10 1809+ (ConPTY requirement).
+
+## Leaving a session
+
+The init files ask `is start --probe` first, run `is start`, and exit with its
+status. Status 213 (`resources::LAUNCH_FAILED`) means that there was no session:
+the shell stays. `tests/session.rs` runs the init files in every shell that is
+installed.
 
 ## Shells
 

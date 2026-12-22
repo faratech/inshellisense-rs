@@ -130,11 +130,21 @@ fn restore_callbacks(command: &mut Subcommand) {
             if let Generator::Script {
                 input: ScriptInput::Argv { argv },
                 post_process,
+                query_term,
                 ..
             } = generator
                 && let Some(inner) =
                     callback(argv, post_process, &command.names, arg.name.as_deref())
             {
+                if matches!(
+                    inner,
+                    PostProcessKind::CommandJson {
+                        command: crate::spec::model::JsonCommand::CargoFeatures
+                    }
+                ) {
+                    // `--features a,b`
+                    *query_term = Some(",".into());
+                }
                 *post_process = PostProcess::Pattern { inner };
             }
         }
@@ -550,6 +560,7 @@ fn patch_systemctl(spec: &mut Subcommand) {
                     },
                     timeout_ms: 5000,
                     cache: None,
+                    query_term: None,
                 });
             }
         }
@@ -636,6 +647,7 @@ fn patch_make(spec: &mut Subcommand) {
                 },
                 timeout_ms: 5000,
                 cache: None,
+                query_term: None,
             });
         }
     }
@@ -793,6 +805,7 @@ fn kill() -> Subcommand {
         },
         timeout_ms: 5000,
         cache: None,
+        query_term: None,
     };
     Subcommand {
         names: vec!["kill".to_string()],
@@ -959,6 +972,20 @@ mod tests {
             matches!(inner, PostProcessKind::TailscaleHosts { ref append } if append == ":"),
             "file-or-host should append ':', got {inner:?}"
         );
+    }
+
+    /// #295: cargo takes several features in one word.
+    #[test]
+    fn cargo_features_are_a_list() {
+        let registry = crate::spec::Registry::new_with_options(false);
+        let cargo = registry.get("cargo").unwrap();
+        let build = cargo.subcommands.iter().find(|s| s.name() == "build");
+        let features = build.unwrap().options.iter();
+        let mut features = features.filter(|o| o.names.iter().any(|n| n == "--features"));
+        assert!(matches!(
+            &features.next().unwrap().args[0].generators[0],
+            Generator::Script { query_term: Some(term), .. } if term == ","
+        ));
     }
 
     /// Every script generator of `spec`, with the path of names to it.

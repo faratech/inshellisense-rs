@@ -128,6 +128,10 @@ pub enum Generator {
         timeout_ms: u32,
         #[serde(default)]
         cache: Option<CacheSpec>,
+        /// What separates the items of a list in one word, as in
+        /// `--features a,b`: only the last item is completed.
+        #[serde(default, alias = "getQueryTerm")]
+        query_term: Option<String>,
     },
     /// Opaque JS generator (no-op without a JS runtime).
     Custom {

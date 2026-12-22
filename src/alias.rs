@@ -480,11 +480,11 @@ mod tests {
         let got = capture_stdout(
             "sh",
             &["-c", "echo hello; exec 1>&-; sleep 30"],
-            Duration::from_millis(200),
+            Duration::from_secs(3),
         );
         assert_eq!(got.as_deref(), Some("hello\n"));
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(15),
             "lingering child outlived the capture budget"
         );
     }

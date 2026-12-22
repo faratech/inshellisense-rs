@@ -2274,6 +2274,7 @@ mod tests {
                 post_process: Default::default(),
                 timeout_ms: 5_000,
                 cache: Some(Default::default()),
+                query_term: None,
             }],
             ..Default::default()
         });
