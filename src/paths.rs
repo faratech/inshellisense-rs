@@ -187,8 +187,14 @@ mod tests {
             unsafe { std::env::set_var(name, value) };
             assert_eq!(absolute_dir_var(name), None, "value {value:?}");
         }
-        unsafe { std::env::set_var(name, "/abs/dir") };
-        assert_eq!(absolute_dir_var(name), Some(PathBuf::from("/abs/dir")));
+        // `/abs/dir` has no drive, so it is not absolute on Windows.
+        let absolute = if cfg!(windows) {
+            r"C:\abs\dir"
+        } else {
+            "/abs/dir"
+        };
+        unsafe { std::env::set_var(name, absolute) };
+        assert_eq!(absolute_dir_var(name), Some(PathBuf::from(absolute)));
         unsafe { std::env::remove_var(name) };
         assert_eq!(absolute_dir_var(name), None);
     }

@@ -489,6 +489,10 @@ mod tests {
 
     /// #93: output followed by a lingering process must still arrive within
     /// budget — stdout closing ends the output, not the child.
+    ///
+    /// Unix only: with Git's `sh` on Windows the pipe stays open after
+    /// `exec 1>&-`, so there is no end of output to notice.
+    #[cfg(unix)]
     #[test]
     fn lingering_subprocess_output_still_arrives() {
         let start = std::time::Instant::now();
