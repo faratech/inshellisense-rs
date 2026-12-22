@@ -81,7 +81,7 @@ fn complete_zoxide_uses_resolved_query_and_ranks_directories() {
         r#"#!/bin/sh
 [ "$1 $2 $3" = "query --list --score" ] || exit 1
 if [ "$#" -ne 3 ]; then
-    [ "$#" -eq 5 ] && [ "$4" = -- ] && [ "$5" = 'work rep' ] || exit 1
+    [ "$#" -eq 6 ] && [ "$4" = -- ] && [ "$5" = work ] && [ "$6" = rep ] || exit 1
 fi
 printf '  15.2 %s/local repo\n10 /remote/work repo\ninvalid line\n' "$PWD"
 "#,

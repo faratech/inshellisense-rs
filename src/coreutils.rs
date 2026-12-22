@@ -174,7 +174,7 @@ fn remember(cache: Option<&Path>, resolved: &str, verdict: Option<bool>) -> bool
 
 /// Part of every fingerprint: raise it when cached specs written by an earlier
 /// release would be read differently now.
-const CACHE_FORMAT: u8 = 2;
+const CACHE_FORMAT: u8 = 3;
 
 /// `~/.inshellisense/coreutils/<fingerprint>/`, keyed by the binary's identity
 /// so an upgraded coreutils re-probes instead of serving a stale utility list.
@@ -186,12 +186,28 @@ fn binary_fingerprint(binary: &Path) -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
+    // `cp -p` and tar restore the mtime, and another build can have the same
+    // size. Nothing sets the change time back (#201).
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{} {} {} {}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    };
+    #[cfg(not(unix))]
+    let inode = String::new();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for bytes in [
         &[CACHE_FORMAT][..],
         binary.to_string_lossy().as_bytes(),
         &meta.len().to_le_bytes()[..],
         &mtime.to_le_bytes()[..],
+        inode.as_bytes(),
     ] {
         for byte in bytes {
             hash ^= *byte as u64;
@@ -211,23 +227,36 @@ fn cache_dir(binary: &Path) -> Option<PathBuf> {
 
 /// Run `binary <args>` and capture stdout, bounded by [`PROBE_TIMEOUT`].
 fn run_capture(binary: &Path, args: &[&str]) -> Probe {
-    run_capture_within(binary, args, PROBE_TIMEOUT)
+    run_capture_within(binary, args, PROBE_TIMEOUT, 0)
+}
+
+/// Ask the program `binary <args>`, which is the utility `util`, for its
+/// `--help` or `--version`.
+fn run_util(binary: &Path, args: &[&str], util: &str) -> Probe {
+    run_capture_within(binary, args, PROBE_TIMEOUT, status_of_help(util))
+}
+
+/// The exit status of `util --help`: `false` fails whatever it is asked, after
+/// answering.
+fn status_of_help(util: &str) -> i32 {
+    i32::from(util == "false")
 }
 
 /// The outcome of one probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Probe {
-    /// Complete stdout from a child that finished within the budget.
+    /// Complete stdout from a child that succeeded within the budget.
     Output(String),
     /// The child outlived the budget and was killed. Whatever that says about
     /// the binary, it is transient — a cold cache, a scanning antivirus — and
     /// must not be remembered as an answer about the implementation.
     Timeout,
-    /// The child could not be spawned or its output could not be read.
+    /// The child could not be spawned, its output could not be read, or it
+    /// reported failure: then what it printed is no answer (#171).
     Failed,
 }
 
-fn run_capture_within(binary: &Path, args: &[&str], timeout: Duration) -> Probe {
+fn run_capture_within(binary: &Path, args: &[&str], timeout: Duration, expected: i32) -> Probe {
     let mut command = Command::new(binary);
     command
         .args(args)
@@ -274,11 +303,16 @@ fn run_capture_within(binary: &Path, args: &[&str], timeout: Duration) -> Probe 
             .min(Duration::from_millis(5));
         match rx.recv_timeout(interval) {
             Ok(bytes) => {
-                if bytes.is_some() {
-                    reap_within(&mut child, timeout.saturating_sub(start.elapsed()));
-                }
+                let status = match &bytes {
+                    Some(_) => reap_within(&mut child, timeout.saturating_sub(start.elapsed())),
+                    None => None,
+                };
                 kill_probe(&mut child);
                 let _ = child.wait();
+                // Still running with its output complete: no failure.
+                if status.is_some_and(|status| status.code() != Some(expected)) {
+                    return Probe::Failed;
+                }
                 return captured_output(bytes);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -289,10 +323,13 @@ fn run_capture_within(binary: &Path, args: &[&str], timeout: Duration) -> Probe 
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         match child.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
                 // A background descendant may hold stdout after the probe
                 // exits. End its process group before awaiting EOF (#127).
                 kill_probe(&mut child);
+                if status.code() != Some(expected) {
+                    return Probe::Failed;
+                }
                 return match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
                     Ok(bytes) => captured_output(bytes),
                     Err(_) => Probe::Timeout,
@@ -333,16 +370,22 @@ fn kill_probe(child: &mut std::process::Child) {
 /// helper) must not outlive the probe: the unbounded `wait()` that used
 /// to sit here hung detection forever (#93). Output is already complete
 /// once stdout is closed, so killing the lingerer loses nothing.
-fn reap_within(child: &mut std::process::Child, budget: Duration) {
+///
+/// `None` when the child did not exit by itself.
+fn reap_within(
+    child: &mut std::process::Child,
+    budget: Duration,
+) -> Option<std::process::ExitStatus> {
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
+            Ok(Some(status)) => return Some(status),
+            Err(_) => return None,
             Ok(None) => {
                 if start.elapsed() >= budget {
                     kill_probe(child);
                     let _ = child.wait();
-                    return;
+                    return None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -422,10 +465,10 @@ impl Coreutils {
     /// `util`? `None` when either probe produced no output — a timed-out or
     /// failed probe is not evidence that the implementations differ.
     fn same_implementation(&self, resolved: &Path, util: &str) -> Option<bool> {
-        let Probe::Output(on_path) = run_capture(resolved, &["--version"]) else {
+        let Probe::Output(on_path) = run_util(resolved, &["--version"], util) else {
             return None;
         };
-        let Probe::Output(ours) = run_capture(&self.binary, &[util, "--version"]) else {
+        let Probe::Output(ours) = run_util(&self.binary, &[util, "--version"], util) else {
             return None;
         };
         let banner = first_line(&on_path);
@@ -470,7 +513,7 @@ impl Coreutils {
         // hardlink: the hardlinks may not be on PATH. Nothing captured — a
         // timeout, or an empty banner — yields no spec and caches nothing,
         // so the next invocation probes afresh instead of serving a stub.
-        let Probe::Output(help) = run_capture(&self.binary, &[util, "--help"]) else {
+        let Probe::Output(help) = run_util(&self.binary, &[util, "--help"], util) else {
             return None;
         };
         if help.trim().is_empty() {
@@ -516,11 +559,11 @@ fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("").trim()
 }
 
-/// A utility name may be `[` (the `test` builtin), which is not a filename.
+/// A utility name may be `[` (the `test` builtin), which is not a filename
+/// everywhere. Different names must stay different: `a-b` and `a_b` used to
+/// share one file (#201).
 fn sanitize(util: &str) -> String {
-    util.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+    crate::generator::encode_url_part(util)
 }
 
 fn named_opt(names: &[&str], description: &str) -> Opt {
@@ -561,6 +604,7 @@ pub fn parse_help(name: &str, help: &str) -> Subcommand {
         // Section headers sit at column zero.
         if !line.starts_with(' ') && trimmed.ends_with(':') {
             section = match trimmed {
+                "Usage:" if usage.is_empty() => Section::Usage,
                 "Options:" => Section::Options,
                 "Arguments:" => Section::Arguments,
                 _ => Section::Other,
@@ -568,10 +612,12 @@ pub fn parse_help(name: &str, help: &str) -> Subcommand {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("Usage:") {
-            if usage.is_empty() {
+            section = if usage.is_empty() {
                 usage = rest.trim().to_string();
-            }
-            section = Section::Other;
+                Section::Usage
+            } else {
+                Section::Other
+            };
             continue;
         }
 
@@ -581,6 +627,15 @@ pub fn parse_help(name: &str, help: &str) -> Subcommand {
                 if spec.description.is_none() && !trimmed.is_empty() {
                     spec.description = Some(trimmed.to_string());
                 }
+            }
+            // More forms of the command, or the rest of a long one (#202).
+            Section::Usage => {
+                if trimmed.is_empty() || !line.starts_with([' ', '\t']) {
+                    section = Section::Other;
+                    continue;
+                }
+                usage.push(' ');
+                usage.push_str(trimmed);
             }
             Section::Options => {
                 if trimmed.is_empty() {
@@ -608,12 +663,13 @@ pub fn parse_help(name: &str, help: &str) -> Subcommand {
     }
 
     spec.options = options;
-    spec.args = usage_args(&usage);
+    spec.args = usage_args(name, &usage);
     spec
 }
 
 enum Section {
     Preamble,
+    Usage,
     Options,
     Arguments,
     Other,
@@ -765,14 +821,20 @@ fn append_description(opt: &mut Opt, continuation: &str) {
     }
 }
 
-/// Derive positional args from the `Usage:` line, so `b2sum <TAB>` completes
+/// Derive positional args from the usage of `util`, so `b2sum <TAB>` completes
 /// paths. Only the operand kinds coreutils actually uses are recognized.
-fn usage_args(usage: &str) -> Vec<Arg> {
-    let upper = usage.to_uppercase();
-    let (template, name) = if upper.contains("DIRECTORY") {
-        (Template::Folders, "DIRECTORY")
-    } else if upper.contains("FILE") {
+fn usage_args(util: &str, usage: &str) -> Vec<Arg> {
+    let operands: Vec<String> = usage
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| !word.eq_ignore_ascii_case(util))
+        .map(str::to_uppercase)
+        .collect();
+    let any = |kinds: &[&str]| operands.iter().any(|o| kinds.iter().any(|k| o.contains(k)));
+    // Files before directories: `SOURCE... DIRECTORY` takes both.
+    let (template, name) = if any(&["FILE", "SOURCE", "SRC", "DEST"]) {
         (Template::Filepaths, "FILE")
+    } else if any(&["DIRECTORY"]) {
+        (Template::Folders, "DIRECTORY")
     } else {
         return Vec::new();
     };
@@ -1036,8 +1098,85 @@ Options:
     /// `[` is a valid utility name and not a valid filename component.
     #[test]
     fn cache_filenames_are_sanitized() {
-        assert_eq!(sanitize("["), "_");
+        assert_eq!(sanitize("["), "%5B");
         assert_eq!(sanitize("sha256sum"), "sha256sum");
+        // #201: one file per utility.
+        assert_ne!(sanitize("a-b"), sanitize("a_b"));
+    }
+
+    /// #201: another binary of the same size, with the mtime put back.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_binary_has_another_fingerprint() {
+        let dir = crate::test_support::unique_temp_dir("fingerprint");
+        let binary = dir.join("coreutils");
+        std::fs::write(&binary, "one").unwrap();
+        let mtime = std::fs::metadata(&binary).unwrap().modified().unwrap();
+        let before = binary_fingerprint(&binary).unwrap();
+        assert_eq!(binary_fingerprint(&binary).unwrap(), before);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&binary, "two").unwrap();
+        let file = std::fs::File::options().write(true).open(&binary).unwrap();
+        file.set_modified(mtime).unwrap();
+        assert_eq!(
+            std::fs::metadata(&binary).unwrap().modified().unwrap(),
+            mtime
+        );
+        assert_ne!(binary_fingerprint(&binary).unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #171: what a failing program prints is not an answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_probe_has_no_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::unique_temp_dir("probe-status");
+        let script = dir.join("probe");
+        std::fs::write(&script, "#!/bin/sh\necho answer\nexit \"$1\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |arg: &str, util: &str| {
+            let budget = Duration::from_secs(20);
+            run_capture_within(&script, &[arg], budget, status_of_help(util))
+        };
+        let answer = Probe::Output("answer\n".into());
+        assert_eq!(run("0", "ls"), answer);
+        assert_eq!(run("1", "ls"), Probe::Failed);
+        assert_eq!(run("1", "false"), answer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #202: the operands may be on a later line of the usage, or have other
+    /// names than `FILE`.
+    #[test]
+    fn operands_are_found_in_any_usage() {
+        let operand = |util: &str, usage: &str| {
+            let help = format!("Does things\n\n{usage}\n\nOptions:\n  -h, --help  Print help\n");
+            let spec = parse_help(util, &help);
+            assert_eq!(spec.options.len(), 1, "{usage}");
+            spec.args.first().map(|arg| arg.templates[0])
+        };
+        let files = Some(Template::Filepaths);
+        let folders = Some(Template::Folders);
+        for (util, usage, expected) in [
+            (
+                "wrap",
+                "Usage: wrap [OPTIONS]\n       wrap [FILE]...",
+                files,
+            ),
+            ("wrap", "Usage:\n  wrap [FILE]...", files),
+            ("copy", "Usage: copy [OPTION]... SOURCE DEST", files),
+            ("copy", "Usage: copy [OPTION]... SOURCE... DIRECTORY", files),
+            ("mk", "Usage: mk [OPTION]... DIRECTORY...", folders),
+            ("filer", "Usage: filer [NUMBER]", None),
+            (
+                "sleep",
+                "Usage: sleep NUMBER[SUFFIX]...\n       sleep OPTION",
+                None,
+            ),
+        ] {
+            assert_eq!(operand(util, usage), expected, "{usage}");
+        }
     }
 
     /// Real uutils 0.10 `cp --help` output: the `--remove-destination`
@@ -1259,11 +1398,11 @@ Options:
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert_eq!(
-            run_capture_within(&script, &["slow"], Duration::from_millis(100)),
+            run_capture_within(&script, &["slow"], Duration::from_millis(100), 0),
             Probe::Timeout
         );
         assert_eq!(
-            run_capture_within(&script, &["fast"], Duration::from_millis(5000)),
+            run_capture_within(&script, &["fast"], Duration::from_millis(5000), 0),
             Probe::Output("banner\n".into())
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1284,7 +1423,7 @@ Options:
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let start = std::time::Instant::now();
-        let got = run_capture_within(&script, &[], Duration::from_millis(200));
+        let got = run_capture_within(&script, &[], Duration::from_millis(200), 0);
         assert_eq!(got, Probe::Output("ls\ncat\n".into()));
         assert!(
             start.elapsed() < Duration::from_secs(5),
@@ -1313,7 +1452,7 @@ Options:
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let start = std::time::Instant::now();
         assert_eq!(
-            run_capture_within(&script, &[], Duration::from_secs(2)),
+            run_capture_within(&script, &[], Duration::from_secs(2), 0),
             Probe::Output("ls\n".into())
         );
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -1336,19 +1475,20 @@ Options:
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let at_cap = MAX_PROBE_OUTPUT_BYTES.to_string();
-        let Probe::Output(bytes) = run_capture_within(&script, &[&at_cap], Duration::from_secs(5))
+        let Probe::Output(bytes) =
+            run_capture_within(&script, &[&at_cap], Duration::from_secs(5), 0)
         else {
             panic!("output exactly at the cap was rejected");
         };
         assert_eq!(bytes.len() as u64, MAX_PROBE_OUTPUT_BYTES);
         let over_cap = (MAX_PROBE_OUTPUT_BYTES + 1).to_string();
         assert_eq!(
-            run_capture_within(&script, &[&over_cap], Duration::from_secs(5)),
+            run_capture_within(&script, &[&over_cap], Duration::from_secs(5), 0),
             Probe::Failed
         );
         let start = std::time::Instant::now();
         assert_eq!(
-            run_capture_within(&script, &["endless"], Duration::from_secs(30)),
+            run_capture_within(&script, &["endless"], Duration::from_secs(30), 0),
             Probe::Failed
         );
         assert!(start.elapsed() < Duration::from_secs(5));

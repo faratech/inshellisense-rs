@@ -7,9 +7,10 @@
 //! Phase 2 change: multiple generators per arg execute concurrently on
 //! scoped threads. One-or-zero generator still takes the fast path.
 
+use crate::spec::filter::path_match;
 use crate::spec::model::{
-    Arg, CacheSpec, CacheStrategy, Generator, PostProcess, PostProcessKind, ProjectFileReader,
-    ScriptInput, Subcommand, Suggestion, SuggestionType, Template,
+    Arg, CacheSpec, CacheStrategy, Generator, JsonCommand, PostProcess, PostProcessKind,
+    ProjectFileReader, ScriptInput, Subcommand, Suggestion, SuggestionType, Template,
 };
 use crate::spec::parser::CommandToken;
 use std::collections::HashMap;
@@ -21,15 +22,58 @@ use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Default)]
-pub(crate) struct Cancellation(Arc<AtomicBool>);
+pub(crate) struct Cancellation(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    /// Since when nobody has been waiting for this run. Set only for runs that
+    /// may outlive the request that started them.
+    unwanted_since: Mutex<Option<Instant>>,
+}
+
+/// How long a run goes on with nobody waiting for it. Each key cancels the
+/// request that is waiting, and makes its own only once the shell has echoed
+/// it; a run has to survive that gap to be shared (#254). Longer in tests,
+/// where a loaded machine makes gaps of its own.
+const UNWANTED_RUN_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 1_000 } else { 300 });
 
 impl Cancellation {
     pub(crate) fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire) || !self.settle(|_| {})
+    }
+
+    /// The last waiter has left: stop soon, unless another one comes.
+    fn unwanted(&self) {
+        self.settle(|since| *since = Some(Instant::now()));
+    }
+
+    /// Someone waits again. `false` when it is too late for that.
+    fn wanted(&self) -> bool {
+        self.settle(|since| *since = None)
+    }
+
+    /// Update `unwanted_since` unless its time has run out, which cancels for
+    /// good. Checked under the lock, so that a run cannot stop after a new
+    /// waiter was told that it goes on.
+    fn settle(&self, update: impl FnOnce(&mut Option<Instant>)) -> bool {
+        let mut since = self
+            .0
+            .unwanted_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.0.cancelled.load(Ordering::Acquire)
+            || since.is_some_and(|since| since.elapsed() >= UNWANTED_RUN_LIMIT)
+        {
+            self.cancel();
+            return false;
+        }
+        update(&mut since);
+        true
     }
 }
 
@@ -38,6 +82,28 @@ thread_local! {
     /// Identity of the command line around the token being completed; see
     /// `with_token_context`.
     static TOKEN_CONTEXT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The argument being completed asks for `debounce`.
+    static DEBOUNCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How long typing has to pause before a debounced argument's generators run,
+/// as upstream has it. Longer in tests, as above.
+const DEBOUNCE: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 100 });
+
+/// Wait out [`DEBOUNCE`]. `false` when the run was cancelled meanwhile.
+fn typing_paused() -> bool {
+    let request = current_request();
+    let start = Instant::now();
+    loop {
+        if request.as_ref().is_some_and(Cancellation::is_cancelled) {
+            return false;
+        }
+        let left = DEBOUNCE.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(POLL_INTERVAL));
+    }
 }
 
 /// Run `run` with uncached script output memoized for `context`: the cwd and
@@ -79,52 +145,109 @@ fn current_token_context() -> Option<u64> {
     TOKEN_CONTEXT.with(std::cell::Cell::get)
 }
 
-/// Output of uncached scripts for the most recent token contexts.
+/// Runs of uncached scripts for the most recent token contexts.
 struct TokenMemo {
     started: Instant,
-    outputs: HashMap<CacheKey, Arc<Vec<String>>>,
+    runs: HashMap<CacheKey, Arc<CacheFlight>>,
 }
 
 /// A token context older than this is not trusted: the user may have paused
 /// mid-word for a long time while the world changed.
 const TOKEN_MEMO_MAX_AGE: Duration = Duration::from_secs(30);
-const TOKEN_MEMO_CONTEXTS: usize = 4;
+/// A failure is trusted for less: the user may be fixing its cause.
+const FAILURE_MEMO_AGE: Duration = Duration::from_secs(5);
+/// Tests run in parallel and would evict each other's.
+const TOKEN_MEMO_CONTEXTS: usize = if cfg!(test) { 256 } else { 4 };
 const TOKEN_MEMO_MAX_ENTRIES: usize = 32;
 
 static TOKEN_MEMO: LazyLock<Mutex<HashMap<u64, TokenMemo>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn memoized_for_token(
-    context: u64,
-    key: CacheKey,
-    run: impl FnOnce() -> Option<Vec<String>>,
-) -> Vec<String> {
-    {
+/// One run per token context and command. Every key typed in the token shares
+/// it, including keys that come while it is still going: a generator slower
+/// than the typing used to be killed and started over at each key (#254), and
+/// one that fails was run again for each (#257).
+fn memoized_for_token(context: u64, key: CacheKey, timeout_ms: u32) -> ScriptOutput {
+    let request = current_request();
+    let flight = {
         let mut memo = TOKEN_MEMO.lock().unwrap_or_else(|e| e.into_inner());
         memo.retain(|_, m| m.started.elapsed() < TOKEN_MEMO_MAX_AGE);
-        if let Some(values) = memo.get(&context).and_then(|m| m.outputs.get(&key)) {
-            return values.as_ref().clone();
+        if !memo.contains_key(&context) && memo.len() >= TOKEN_MEMO_CONTEXTS {
+            let oldest = memo.iter().min_by_key(|(_, m)| m.started).map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                memo.remove(&oldest);
+            }
         }
-    }
-    // Not held across the run: other requests must not wait on it.
-    let Some(values) = run() else {
-        return Vec::new();
+        let runs = &mut memo
+            .entry(context)
+            .or_insert_with(|| TokenMemo {
+                started: Instant::now(),
+                runs: HashMap::new(),
+            })
+            .runs;
+        let shared = runs.get(&key).filter(|run| run.usable()).cloned();
+        let flight = match shared {
+            Some(flight) => flight,
+            None if runs.len() >= TOKEN_MEMO_MAX_ENTRIES && !runs.contains_key(&key) => {
+                drop(memo);
+                let cwd = key.cwd.as_deref().unwrap_or_default();
+                return run_and_split(&key.command, &key.separator, timeout_ms, cwd).map(Arc::new);
+            }
+            None => {
+                let flight = Arc::new(CacheFlight::default());
+                runs.insert(key.clone(), flight.clone());
+                let done = flight.clone();
+                let cwd = key.cwd.clone().unwrap_or_default();
+                spawn_run(&flight.cancel, &key, timeout_ms, cwd, move |output| {
+                    done.finish(output)
+                });
+                flight
+            }
+        };
+        flight.waiters.fetch_add(1, Ordering::Relaxed);
+        flight
     };
-    let mut memo = TOKEN_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-    if !memo.contains_key(&context) && memo.len() >= TOKEN_MEMO_CONTEXTS {
-        let oldest = memo.iter().min_by_key(|(_, m)| m.started).map(|(k, _)| *k);
-        if let Some(oldest) = oldest {
-            memo.remove(&oldest);
-        }
+    let output = flight.wait(run_budget(timeout_ms), request.as_ref());
+    // Serialize the last departure with the arrival of another waiter.
+    let _memo = TOKEN_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if flight.waiters.fetch_sub(1, Ordering::Relaxed) == 1 {
+        flight.cancel.unwanted();
     }
-    let entry = memo.entry(context).or_insert_with(|| TokenMemo {
-        started: Instant::now(),
-        outputs: HashMap::new(),
-    });
-    if entry.outputs.len() < TOKEN_MEMO_MAX_ENTRIES {
-        entry.outputs.insert(key, Arc::new(values.clone()));
+    output
+}
+
+/// Run a script on a thread of its own, under `cancel`, and hand its output to
+/// `finish` — `None` when it failed, was cancelled, or could not be started.
+fn spawn_run(
+    cancel: &Cancellation,
+    key: &CacheKey,
+    timeout_ms: u32,
+    cwd: String,
+    finish: impl Fn(ScriptOutput) + Clone + Send + 'static,
+) {
+    let debounced = DEBOUNCED.get();
+    let (cancel, key, done) = (cancel.clone(), key.clone(), finish.clone());
+    let spawned = std::thread::Builder::new()
+        .name("is-generator-run".into())
+        .spawn(move || {
+            DEBOUNCED.set(debounced);
+            done(with_request(Some(cancel), || {
+                run_and_split(&key.command, &key.separator, timeout_ms, &cwd).map(Arc::new)
+            }));
+        });
+    if spawned.is_err() {
+        finish(None);
     }
-    values
+}
+
+/// How long to wait for a run that may take `timeout_ms`.
+fn run_budget(timeout_ms: u32) -> Duration {
+    let pause = if DEBOUNCED.get() {
+        DEBOUNCE
+    } else {
+        Duration::ZERO
+    };
+    Duration::from_millis(u64::from(timeout_ms) + 50) + pause
 }
 
 fn current_request() -> Option<Cancellation> {
@@ -157,6 +280,12 @@ struct CacheEntry {
 #[derive(Default)]
 struct CacheState {
     cached: Option<CachedOutput>,
+    /// The longest any caller so far wants the output kept, and whether one
+    /// takes it stale.
+    keep: Option<Duration>,
+    serves_stale: bool,
+    /// The token context of the last failed run, its timeout and its end.
+    failed: Option<(u64, u32, Instant)>,
     // A timeout governs execution, not the cached output. Calls with different
     // budgets share successful snapshots but must not inherit another run's
     // shorter deadline or extend a shorter caller's deadline.
@@ -176,12 +305,34 @@ struct CacheFlight {
     cancel: Cancellation,
     waiters: AtomicUsize,
     refresh: bool,
+    /// When the run failed by itself, as opposed to being cancelled.
+    failed: std::sync::OnceLock<Instant>,
 }
 
 impl CacheFlight {
-    fn wait(&self, timeout_ms: u32, request: Option<&Cancellation>) -> ScriptOutput {
+    fn finish(&self, output: ScriptOutput) {
+        if output.is_none() && !self.cancel.is_cancelled() {
+            let _ = self.failed.set(Instant::now());
+        }
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(output);
+        self.done.notify_all();
+    }
+
+    /// Can another request of the same token context share this run?
+    fn usable(&self) -> bool {
+        match &*self.result.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => self.cancel.wanted(),
+            Some(Some(_)) => true,
+            Some(None) => self
+                .failed
+                .get()
+                .is_some_and(|at| at.elapsed() < FAILURE_MEMO_AGE),
+        }
+    }
+
+    fn wait(&self, budget: Duration, request: Option<&Cancellation>) -> ScriptOutput {
         let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms) + 50);
+        let deadline = Instant::now() + budget;
         while result.is_none() {
             if request.is_some_and(Cancellation::is_cancelled) {
                 return None;
@@ -253,6 +404,10 @@ pub fn suggestions_for_arg(
         ));
     }
 
+    // Only while typing; offline there is no next key to wait for (#255).
+    let debounced = arg.debounce && current_request().is_some();
+    let was_debounced = DEBOUNCED.replace(debounced);
+
     // Multi-generator fan-out: scoped threads run shell generators in
     // parallel. Single-generator arg stays on the caller's thread.
     match arg.generators.len() {
@@ -277,6 +432,7 @@ pub fn suggestions_for_arg(
                     .map(|g| {
                         let request = request.clone();
                         scope.spawn(move || {
+                            DEBOUNCED.set(debounced);
                             with_token_context(token_context, || {
                                 with_request(request, || {
                                     run_generator(
@@ -299,6 +455,7 @@ pub fn suggestions_for_arg(
             }
         }
     }
+    DEBOUNCED.set(was_debounced);
 
     out
 }
@@ -410,7 +567,10 @@ fn zoxide_suggestions(cwd: &str, tokens: &[CommandToken]) -> Vec<Suggestion> {
         })
         .collect();
     if !terms.is_empty() {
-        argv.extend(["--".into(), terms.join(" ")]);
+        // One argument each, as `z` itself passes them: a single `foo bar`
+        // only matches a path with that very text in it (#253).
+        argv.push("--".into());
+        argv.extend(terms.iter().map(|term| term.to_string()));
     }
 
     let local = std::path::absolute(if cwd.is_empty() { "." } else { cwd }).ok();
@@ -530,26 +690,7 @@ fn rust_toolchains(cwd: &str, prefix: &str) -> Vec<Suggestion> {
     run_shell_line(&command, "\n", 2_000, Some(&cache), cwd)
         .into_iter()
         .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let toolchain = words.next()?;
-            // Rustup prints a sentence, not a toolchain, when its home is empty.
-            if words.next().is_some_and(|word| !word.starts_with('(')) {
-                return None;
-            }
-            let name = [
-                "-x86_64-",
-                "-aarch64-",
-                "-i686-",
-                "-arm-",
-                "-armv7-",
-                "-riscv64gc-",
-                "-powerpc64le-",
-                "-s390x-",
-                "-loongarch64-",
-            ]
-            .into_iter()
-            .find_map(|target| toolchain.split_once(target).map(|(name, _)| name))
-            .unwrap_or(toolchain);
+            let name = toolchain_channel(installed_toolchain(&line)?);
             Some(Suggestion {
                 name: format!("+{name}"),
                 description: Some(line),
@@ -559,6 +700,37 @@ fn rust_toolchains(cwd: &str, prefix: &str) -> Vec<Suggestion> {
             })
         })
         .collect()
+}
+
+/// The toolchain of one `rustup toolchain list` line, which is its name and
+/// perhaps a parenthesized status. With none installed rustup prints a
+/// sentence instead.
+fn installed_toolchain(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    let toolchain = words.next()?;
+    words
+        .next()
+        .is_none_or(|word| word.starts_with('('))
+        .then_some(toolchain)
+}
+
+/// `nightly-2026-01-01` for `nightly-2026-01-01-x86_64-unknown-linux-gnu`. A
+/// linked toolchain has whatever name the user gave it.
+fn toolchain_channel(toolchain: &str) -> &str {
+    [
+        "-x86_64-",
+        "-aarch64-",
+        "-i686-",
+        "-arm-",
+        "-armv7-",
+        "-riscv64gc-",
+        "-powerpc64le-",
+        "-s390x-",
+        "-loongarch64-",
+    ]
+    .into_iter()
+    .find_map(|target| toolchain.split_once(target).map(|(name, _)| name))
+    .unwrap_or(toolchain)
 }
 
 fn docker_images(cwd: &str) -> Vec<Suggestion> {
@@ -646,7 +818,8 @@ fn npm_workspaces(cwd: &str) -> Vec<Suggestion> {
     Vec::new()
 }
 
-fn encode_url_part(input: &str) -> String {
+/// Percent-encode everything but letters, digits and `-_.~`.
+pub(crate) fn encode_url_part(input: &str) -> String {
     use std::fmt::Write;
     let mut encoded = String::new();
     for byte in input.bytes() {
@@ -734,19 +907,70 @@ fn npm_registry(cwd: &str, prefix: &str) -> Vec<Suggestion> {
         ..Default::default()
     };
     // Parse the whole document since curl may return formatted JSON.
-    let raw = run_shell_line(
+    let Some(reply) = run_shared(
         &Invocation::Argv(argv.map(String::from).to_vec()),
         "\0",
         5_000,
         Some(&cache),
         cwd,
-    );
-    let Ok(value) =
-        serde_json::from_str::<serde_json::Value>(raw.first().map_or("", String::as_str))
-    else {
+    ) else {
         return Vec::new();
     };
-    if let Some(pkg) = version {
+    npm_suggestions(&reply, version.as_deref()).to_vec()
+}
+
+/// A cached npm reply and what it offers.
+struct NpmReply {
+    reply: std::sync::Weak<Vec<String>>,
+    suggestions: Arc<[Suggestion]>,
+}
+
+/// The replies used last. A package with
+/// thousands of versions is megabytes of JSON, and every key typed in the
+/// version asks for it again (#256).
+static NPM_REPLIES: Mutex<Vec<NpmReply>> = Mutex::new(Vec::new());
+const NPM_REPLIES_KEPT: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// npm replies parsed by this thread, for tests.
+    static NPM_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `reply` is one cached answer, so its address identifies it for as long as
+/// the weak reference exists.
+fn npm_suggestions(reply: &Arc<Vec<String>>, version_of: Option<&str>) -> Arc<[Suggestion]> {
+    let known = NPM_REPLIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|known| std::ptr::eq(known.reply.as_ptr(), Arc::as_ptr(reply)))
+        .map(|known| known.suggestions.clone());
+    if let Some(known) = known {
+        return known;
+    }
+    #[cfg(test)]
+    NPM_PARSES.with(|parses| parses.set(parses.get() + 1));
+    let text = reply.first().map_or("", String::as_str);
+    let suggestions: Arc<[Suggestion]> = parse_npm_reply(text, version_of).into();
+    let mut replies = NPM_REPLIES.lock().unwrap_or_else(|e| e.into_inner());
+    replies.retain(|known| known.reply.strong_count() > 0);
+    if replies.len() >= NPM_REPLIES_KEPT {
+        replies.remove(0);
+    }
+    replies.push(NpmReply {
+        reply: Arc::downgrade(reply),
+        suggestions: suggestions.clone(),
+    });
+    suggestions
+}
+
+/// The versions of the package `version_of`, or the packages a search found.
+fn parse_npm_reply(text: &str, version_of: Option<&str>) -> Vec<Suggestion> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    if let Some(pkg) = version_of {
         let mut out = Vec::new();
         if let Some(tags) = value["dist-tags"].as_object() {
             out.extend(tags.iter().map(|(tag, version)| Suggestion {
@@ -803,8 +1027,7 @@ fn file_exists_then(
     sub: &Subcommand,
     cwd: &str,
 ) -> Vec<Suggestion> {
-    let cwd_path = if cwd.is_empty() { "." } else { cwd };
-    let target = std::path::Path::new(cwd_path).join(rel_path);
+    let target = working_dir(cwd).join(rel_path);
     if !target.exists() {
         return Vec::new();
     }
@@ -1115,16 +1338,30 @@ fn template_suggestions(
         // loaded for ghost text. Re-reading the file here cost a full read
         // and parse on every keystroke (#231). Offline `complete` passes
         // none, as upstream has no live session history there.
-        Template::History => history
-            .unwrap_or_default()
-            .iter()
-            .map(|h| Suggestion {
+        //
+        // Only what can match is copied: this is up to 10,000 entries per
+        // keystroke (#258). The ranking applies the argument's own strategy.
+        Template::History => {
+            use crate::spec::filter::ci_contains;
+            let entry = |h: &String| Suggestion {
                 name: h.clone(),
                 suggestion_type: SuggestionType::Arg,
                 priority: Some(55),
                 ..Default::default()
-            })
-            .collect(),
+            };
+            let history = history.unwrap_or_default().iter();
+            if prefix.is_empty() {
+                history
+                    .take(crate::suggest::MAX_SUGGESTIONS)
+                    .map(entry)
+                    .collect()
+            } else {
+                history
+                    .filter(|h| ci_contains(h, prefix))
+                    .map(entry)
+                    .collect()
+            }
+        }
         // Fig's `help` template completes the parent command's subcommands.
         // Returning nothing meant `<cmd> help <TAB>` offered nothing at all.
         Template::Help => help_subcommands
@@ -1304,8 +1541,14 @@ fn directory_entries(target: &Path) -> Option<Arc<Vec<ListedEntry>>> {
     Some(entries)
 }
 
+/// `cwd` as a path. It is empty until the shell has reported one, which means
+/// the directory we run in (#169).
+fn working_dir(cwd: &str) -> &Path {
+    Path::new(if cwd.is_empty() { "." } else { cwd })
+}
+
 fn list_paths(cwd: &str, prefix: &str, dirs_only: bool, add_parent: bool) -> Vec<Suggestion> {
-    let base = Path::new(cwd);
+    let base = working_dir(cwd);
     let (dir, file_prefix) = split_path_prefix(prefix);
     let target = if let Some(expanded) = expand_tilde(dir) {
         expanded
@@ -1323,7 +1566,7 @@ fn list_paths(cwd: &str, prefix: &str, dirs_only: bool, add_parent: bool) -> Vec
     let needle = file_prefix.to_lowercase();
     let matching = entries
         .iter()
-        .filter(|e| e.folded.contains(&needle) && (!dirs_only || e.is_dir));
+        .filter(|e| (!dirs_only || e.is_dir) && path_match(&e.folded, &needle).is_some());
     // Filepaths template: plain alphabetical (hidden dotfiles come first
     // since `.` < any letter in ASCII). Files and directories interleave —
     // upstream does NOT group dirs first, and does NOT add `..` here (that
@@ -1378,13 +1621,57 @@ fn list_paths(cwd: &str, prefix: &str, dirs_only: bool, add_parent: bool) -> Vec
     out
 }
 
+/// The paths that match a spec's glob pattern, as `ls -d <pattern>` lists them.
+/// A shell also split the pattern at spaces, and ran what follows a `;` (#172).
 fn glob_paths(pattern: &str, cwd: &str) -> Vec<Suggestion> {
-    let script_str = format!("ls -d {} 2>/dev/null", pattern);
-    run_shell_line(&Invocation::Shell(script_str), "\n", 5000, None, cwd)
+    use crate::spec::filter::{glob_match, has_wildcard};
+    let home = expand_tilde(pattern.split('/').next().unwrap_or_default());
+    let (root, pattern) = match home {
+        Some(home) => (
+            format!("{}/", home.display()),
+            pattern.split_once('/').map_or("", |(_, rest)| rest),
+        ),
+        None if pattern.starts_with('/') => ("/".to_string(), pattern),
+        None => (String::new(), pattern),
+    };
+    let mut found = vec![(root, true)];
+    for component in pattern.split('/').filter(|c| !c.is_empty()) {
+        let mut next = Vec::new();
+        for (base, _) in found.into_iter().filter(|(_, is_dir)| *is_dir) {
+            let base = if base.is_empty() || base.ends_with('/') {
+                base
+            } else {
+                base + "/"
+            };
+            let dir = working_dir(cwd).join(&base);
+            if !has_wildcard(component) {
+                if let Ok(target) = std::fs::metadata(dir.join(component)) {
+                    next.push((format!("{base}{component}"), target.is_dir()));
+                }
+                continue;
+            }
+            next.extend(
+                directory_entries(&dir)
+                    .iter()
+                    .flat_map(|entries| entries.iter())
+                    .filter(|e| component.starts_with('.') || !e.name.starts_with('.'))
+                    .filter(|e| glob_match(component, &e.name))
+                    .map(|e| (format!("{base}{}", e.name), e.is_dir)),
+            );
+        }
+        found = next;
+    }
+    let dirs_only = pattern.ends_with('/');
+    found
         .into_iter()
-        .map(|name| Suggestion {
+        .filter(|(name, is_dir)| !name.is_empty() && (*is_dir || !dirs_only))
+        .map(|(name, is_dir)| Suggestion {
             name,
-            suggestion_type: SuggestionType::File,
+            suggestion_type: if is_dir {
+                SuggestionType::Folder
+            } else {
+                SuggestionType::File
+            },
             priority: Some(60),
             ..Default::default()
         })
@@ -1439,9 +1726,22 @@ fn run_shell_line(
     cache: Option<&CacheSpec>,
     cwd: &str,
 ) -> Vec<String> {
+    run_shared(command, sep, timeout_ms, cache, cwd)
+        .map(Arc::unwrap_or_clone)
+        .unwrap_or_default()
+}
+
+/// `run_shell_line` without copying cached output. `None` when there is none.
+fn run_shared(
+    command: &Invocation,
+    sep: &str,
+    timeout_ms: u32,
+    cache: Option<&CacheSpec>,
+    cwd: &str,
+) -> ScriptOutput {
     let request = current_request();
     if request.as_ref().is_some_and(Cancellation::is_cancelled) {
-        return Vec::new();
+        return None;
     }
     let timeout_ms = timeout_ms.max(1);
     // No policy, or a zero TTL, bypasses both cache reads and cache writes.
@@ -1457,11 +1757,9 @@ fn run_shell_line(
                 cwd: Some(cwd.to_string()),
                 separator: sep.to_string(),
             };
-            return memoized_for_token(context, key, || {
-                run_and_split(command, sep, timeout_ms, cwd)
-            });
+            return memoized_for_token(context, key, timeout_ms);
         }
-        return run_and_split(command, sep, timeout_ms, cwd).unwrap_or_default();
+        return run_and_split(command, sep, timeout_ms, cwd).map(Arc::new);
     };
 
     // Cache values depend on invocation kind, argv boundaries, separator and
@@ -1474,29 +1772,36 @@ fn run_shell_line(
     };
     let entry = {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(&key) {
+            // Room for a new entry: drop what no caller would accept any more.
+            // An npm reply can be 4 MiB (#256).
+            cache.retain(|_, entry| Arc::strong_count(entry) > 1 || entry.worth_keeping());
+        }
         if let Some(entry) = cache.get(&key) {
             entry.clone()
         } else if cache.len() < MAX_CACHE_ENTRIES {
-            cache.entry(key).or_default().clone()
+            cache.entry(key.clone()).or_default().clone()
         } else if let Some(idle) = cache
             .iter()
             .find(|(_, entry)| Arc::strong_count(entry) == 1)
             .map(|(key, _)| key.clone())
         {
             cache.remove(&idle);
-            cache.entry(key).or_default().clone()
+            cache.entry(key.clone()).or_default().clone()
         } else {
             // Never evict active flights. Run this request without a cache
             // entry if all slots are busy.
             drop(cache);
-            return run_and_split(command, sep, timeout_ms, cwd).unwrap_or_default();
+            return run_and_split(command, sep, timeout_ms, cwd).map(Arc::new);
         }
     };
     let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.keep = state.keep.max(Some(spec.ttl()));
+    state.serves_stale |= matches!(spec.strategy, CacheStrategy::StaleWhileRevalidate);
     if let Some(cached) = &state.cached
         && cached.at.elapsed() < spec.ttl()
     {
-        return (*cached.values).clone();
+        return Some(cached.values.clone());
     }
 
     let stale = match spec.strategy {
@@ -1505,14 +1810,23 @@ fn run_shell_line(
         }
         CacheStrategy::MaxAge => None,
     };
-    if let Some(stale) = &stale
-        && !state.in_flight.is_empty()
+    if let Some((context, timeout, at)) = state.failed
+        && current_token_context() == Some(context)
+        && timeout >= timeout_ms
+        && at.elapsed() < FAILURE_MEMO_AGE
     {
+        return stale;
+    }
+    if stale.is_some() && !state.in_flight.is_empty() {
         // One ongoing execution is enough for stale callers, regardless of
         // its timeout. Their next request can retry if that refresh fails.
-        return (**stale).clone();
+        return stale;
     }
-    let (flight, launch) = match state.in_flight.get(&timeout_ms) {
+    let running = state
+        .in_flight
+        .get(&timeout_ms)
+        .filter(|flight| flight.refresh || flight.cancel.wanted());
+    let (flight, launch) = match running {
         Some(flight) => (flight.clone(), false),
         None => {
             let flight = Arc::new(CacheFlight {
@@ -1529,29 +1843,21 @@ fn run_shell_line(
     drop(state);
 
     if launch {
-        let entry_for_thread = entry.clone();
-        let flight_for_thread = flight.clone();
-        let command = command.clone();
-        let sep = sep.to_string();
-        let cwd = cwd.to_string();
-        if std::thread::Builder::new()
-            .name("is-generator-cache".into())
-            .spawn(move || {
-                let output = with_request(Some(flight_for_thread.cancel.clone()), || {
-                    run_and_split(&command, &sep, timeout_ms, &cwd).map(Arc::new)
-                });
-                finish_cache_run(&entry_for_thread, &flight_for_thread, timeout_ms, output);
-            })
-            .is_err()
-        {
-            finish_cache_run(&entry, &flight, timeout_ms, None);
-        }
+        let (entry, flight) = (entry.clone(), flight.clone());
+        let context = current_token_context();
+        spawn_run(
+            &flight.cancel.clone(),
+            &key,
+            timeout_ms,
+            cwd.to_string(),
+            move |output| finish_cache_run(&entry, &flight, timeout_ms, context, output),
+        );
     }
-    if let Some(stale) = stale {
-        return (*stale).clone();
+    if stale.is_some() {
+        return stale;
     }
 
-    let output = flight.wait(timeout_ms, request.as_ref());
+    let output = flight.wait(run_budget(timeout_ms), request.as_ref());
     // Serialize the last departure with registration of another waiter.
     let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
     if flight.waiters.fetch_sub(1, Ordering::Relaxed) == 1
@@ -1561,19 +1867,41 @@ fn run_shell_line(
             .get(&timeout_ms)
             .is_some_and(|current| Arc::ptr_eq(current, &flight))
     {
-        flight.cancel.cancel();
-        state.in_flight.remove(&timeout_ms);
+        if DEBOUNCED.get() {
+            // The next key asks for something else, or it is not the pause
+            // that the run is waiting for.
+            flight.cancel.cancel();
+            state.in_flight.remove(&timeout_ms);
+        } else {
+            flight.cancel.unwanted();
+        }
     }
-    output.map(|v| (*v).clone()).unwrap_or_default()
+    output
+}
+
+impl CacheEntry {
+    /// Would any caller seen so far still take the cached output?
+    fn worth_keeping(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.cached.as_ref().is_some_and(|cached| {
+            state.serves_stale || state.keep.is_some_and(|keep| cached.at.elapsed() < keep)
+        })
+    }
 }
 
 fn finish_cache_run(
     entry: &CacheEntry,
     flight: &CacheFlight,
     timeout_ms: u32,
+    context: Option<u64>,
     output: ScriptOutput,
 ) {
     let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    if output.is_some() {
+        state.failed = None;
+    } else if !flight.cancel.is_cancelled() {
+        state.failed = context.map(|context| (context, timeout_ms, Instant::now()));
+    }
     if state
         .in_flight
         .get(&timeout_ms)
@@ -1588,8 +1916,7 @@ fn finish_cache_run(
         state.in_flight.remove(&timeout_ms);
     }
     drop(state);
-    *flight.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(output);
-    flight.done.notify_all();
+    flight.finish(output);
 }
 
 fn run_and_split(
@@ -1598,6 +1925,9 @@ fn run_and_split(
     timeout_ms: u32,
     cwd: &str,
 ) -> Option<Vec<String>> {
+    if DEBOUNCED.get() && !typing_paused() {
+        return None;
+    }
     run_command_with_timeout(command, cwd, timeout_ms).map(|bytes| {
         String::from_utf8_lossy(&bytes)
             .split(sep)
@@ -1612,6 +1942,16 @@ fn run_and_split(
 fn build_command(invocation: &Invocation) -> Option<Command> {
     match invocation {
         Invocation::Argv(argv) => {
+            // `command` is the shell's way around its own functions. Without a
+            // shell there are none, nor is there such a program (#199).
+            let argv = match argv.split_first()? {
+                (first, rest)
+                    if first == "command" && rest.first().is_some_and(|a| !a.starts_with('-')) =>
+                {
+                    rest
+                }
+                _ => argv,
+            };
             let (program, args) = argv.split_first()?;
             let mut command = Command::new(program);
             command.args(args);
@@ -1933,20 +2273,13 @@ fn apply_pattern(raw: Vec<String>, kind: &PostProcessKind) -> Vec<Suggestion> {
             json_to_suggestions(&blob, Some(path))
         }
         PostProcessKind::GitBranches {} => raw
-            .into_iter()
-            .map(|line| line.trim_start_matches('*').trim().to_string())
-            .filter(|line| !line.is_empty() && line != "HEAD")
-            .map(|line| {
-                let stripped = line
-                    .strip_prefix("remotes/")
-                    .map(|s| s.to_string())
-                    .unwrap_or(line);
-                Suggestion {
-                    name: stripped,
-                    suggestion_type: SuggestionType::Arg,
-                    priority: Some(60),
-                    ..Default::default()
-                }
+            .iter()
+            .filter_map(|line| Some(branch_line(line)?.1))
+            .map(|name| Suggestion {
+                name: name.strip_prefix("remotes/").unwrap_or(name).to_string(),
+                suggestion_type: SuggestionType::Arg,
+                priority: Some(60),
+                ..Default::default()
             })
             .collect(),
         PostProcessKind::KeyValueColon {} => raw
@@ -1967,22 +2300,28 @@ fn apply_pattern(raw: Vec<String>, kind: &PostProcessKind) -> Vec<Suggestion> {
                 })
             })
             .collect(),
-        PostProcessKind::GitBranchList {} => raw
-            .into_iter()
-            .map(|line| {
-                let is_current = line.trim_start().starts_with('*');
-                (is_current, clean_raw_line(line))
-            })
-            .filter(|(_, name)| {
-                !name.is_empty() && !name.contains(" -> ") && !name.starts_with("(HEAD ")
-            })
-            .map(|(is_current, name)| Suggestion {
-                name,
-                suggestion_type: SuggestionType::Arg,
-                priority: Some(if is_current { 100 } else { 75 }),
-                ..Default::default()
-            })
-            .collect(),
+        PostProcessKind::GitBranchList { keep_remote } => {
+            let mut seen = std::collections::HashSet::new();
+            raw.iter()
+                .filter_map(|line| branch_line(line))
+                .map(|(is_current, name)| {
+                    let name = match name.strip_prefix("remotes/") {
+                        Some(name) if *keep_remote => name,
+                        Some(name) => name.split_once('/').map_or(name, |(_, branch)| branch),
+                        None => name,
+                    };
+                    (is_current, name)
+                })
+                // Local branches come first, and `x` is often in a remote too.
+                .filter(|(_, name)| seen.insert(*name))
+                .map(|(is_current, name)| Suggestion {
+                    name: name.to_string(),
+                    suggestion_type: SuggestionType::Arg,
+                    priority: Some(if is_current { 100 } else { 75 }),
+                    ..Default::default()
+                })
+                .collect()
+        }
         PostProcessKind::FirstTokenRest {} => raw
             .into_iter()
             .filter_map(|line| {
@@ -2025,6 +2364,304 @@ fn apply_pattern(raw: Vec<String>, kind: &PostProcessKind) -> Vec<Suggestion> {
                 })
             })
             .collect(),
+        PostProcessKind::RustupToolchains {} => rustup_toolchains_to_suggestions(raw),
+        PostProcessKind::RustupTargets {} => rustup_targets_to_suggestions(raw),
+        PostProcessKind::TailscaleHosts { append } => tailscale_hosts_to_suggestions(&raw, append),
+        PostProcessKind::RustupInstalledTargets {} => rustup_targets_to_suggestions(raw)
+            .into_iter()
+            .filter(|target| target.description.is_some())
+            .collect(),
+        PostProcessKind::SignalNames {} => raw_to_suggestions(
+            raw.iter()
+                .flat_map(|line| line.split_whitespace())
+                .filter(|word| !word.starts_with(|c: char| c.is_ascii_digit()))
+                .map(String::from)
+                .collect(),
+        ),
+        PostProcessKind::CommandJson { command } => command_json(&raw.join("\n"), *command),
+    }
+}
+
+/// One line of `git branch`: whether the branch is the current one, and its
+/// name. `None` for lines that name no branch: `origin/HEAD -> origin/main`,
+/// `(HEAD detached at 1a2b3c)`, `(no branch, rebasing x)`.
+fn branch_line(line: &str) -> Option<(bool, &str)> {
+    let line = line.trim();
+    let (is_current, name) = match line.strip_prefix("* ") {
+        Some(name) => (true, name.trim_start()),
+        // Checked out in another worktree.
+        None => (false, line.strip_prefix("+ ").unwrap_or(line).trim_start()),
+    };
+    let is_branch = !name.is_empty()
+        && !name.contains(" -> ")
+        // A branch can start with `(`, but not contain a space.
+        && !(name.starts_with('(') && name.contains(' '))
+        && name.rsplit('/').next() != Some("HEAD");
+    is_branch.then_some((is_current, name))
+}
+
+/// What upstream's callback for `command` makes of its JSON output (#198).
+fn command_json(text: &str, command: JsonCommand) -> Vec<Suggestion> {
+    use serde_json::Value;
+    let Ok(json) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let item = |name: &str, description: Option<String>, icon: Option<&str>| Suggestion {
+        name: name.to_string(),
+        description,
+        icon: icon.map(String::from),
+        suggestion_type: SuggestionType::Arg,
+        priority: Some(60),
+        ..Default::default()
+    };
+    let text = |value: &Value| value.as_str().map(String::from);
+    let list = |value: &'_ Value| value.as_array().cloned().unwrap_or_default();
+    let entries = |value: &Value| value.as_object().cloned().unwrap_or_default();
+    match command {
+        JsonCommand::AmplifyEnvs => list(&json["envs"])
+            .iter()
+            .filter_map(|env| Some(item(env.as_str()?, Some("Environment".into()), None)))
+            .collect(),
+        JsonCommand::AnsiblePlugins => entries(&json)
+            .iter()
+            .map(|(name, description)| item(name, text(description), None))
+            .collect(),
+        JsonCommand::CargoFeatures => entries(&json["features"])
+            .iter()
+            .map(|(name, enables)| {
+                let enables: Vec<String> = list(enables).iter().filter_map(text).collect();
+                let description = format!("Features: [{}]", enables.join(", "));
+                item(name, Some(description), Some("🎚"))
+            })
+            .collect(),
+        JsonCommand::FigState => entries(&json)
+            .iter()
+            .map(|(key, value)| item(key, Some(value.to_string()), None))
+            .collect(),
+        JsonCommand::FlyApps => list(&json)
+            .iter()
+            .filter_map(|app| {
+                let name = app["ID"].as_str().or_else(|| app["Name"].as_str())?;
+                let organization = app["Organization"]["Slug"].as_str();
+                let icon = match app["Status"].as_str() {
+                    Some("running" | "deployed") => "🟢",
+                    Some("pending") => "🟡",
+                    _ => "🔴",
+                };
+                let description = organization.map(|slug| format!("Organization: {slug}"));
+                Some(item(name, description, Some(icon)))
+            })
+            .collect(),
+        JsonCommand::FlyOrgs => {
+            let mut orgs: Vec<_> = entries(&json).into_iter().collect();
+            orgs.sort_by_cached_key(|(id, name)| {
+                (id != "personal", text(name).map(|n| n.to_lowercase()))
+            });
+            orgs.iter()
+                .map(|(id, name)| {
+                    let icon = if id == "personal" { "👤" } else { "🏢" };
+                    item(id, text(name), Some(icon))
+                })
+                .collect()
+        }
+        JsonCommand::S3Buckets => list(&json["Buckets"])
+            .iter()
+            .filter_map(|bucket| {
+                let created = bucket["CreationDate"].as_str().map(|date| {
+                    let day = date.split('T').next().unwrap_or(date);
+                    format!("Created: {day}")
+                });
+                Some(item(bucket["Name"].as_str()?, created, None))
+            })
+            .collect(),
+        JsonCommand::SakeCommands => entries(&json["groups"])
+            .values()
+            .flat_map(list)
+            .filter_map(|command| {
+                Some(Suggestion {
+                    priority: Some(76),
+                    ..item(
+                        command["name"].as_str()?,
+                        text(&command["description"]),
+                        Some("🍶"),
+                    )
+                })
+            })
+            .collect(),
+        JsonCommand::ScarbMembers => list(&json["workspace"]["members"])
+            .iter()
+            .filter_map(|member| Some(item(member.as_str()?.split(' ').next()?, None, None)))
+            .collect(),
+        JsonCommand::TaskIds
+        | JsonCommand::TaskFilters
+        | JsonCommand::TaskIdsAndFilters
+        | JsonCommand::TaskChanges => {
+            let tasks = list(&json);
+            let open = |task: &&Value| task["status"] != "completed";
+            let mut out = Vec::new();
+            if matches!(
+                command,
+                JsonCommand::TaskIds | JsonCommand::TaskIdsAndFilters
+            ) {
+                // A deleted task has no number any more.
+                out.extend(tasks.iter().filter(open).filter_map(|task| {
+                    let id = task["id"].as_u64().filter(|id| *id > 0)?;
+                    Some(item(
+                        &id.to_string(),
+                        text(&task["description"]),
+                        Some("☑️"),
+                    ))
+                }));
+            }
+            if command == JsonCommand::TaskIds {
+                return out;
+            }
+            let mut projects = std::collections::BTreeMap::<&str, usize>::new();
+            for project in tasks
+                .iter()
+                .filter(open)
+                .filter_map(|t| t["project"].as_str())
+            {
+                *projects.entry(project).or_default() += 1;
+            }
+            out.extend(projects.iter().map(|(project, count)| {
+                let name = format!("project:{project}");
+                item(&name, Some(format!("{count} tasks")), Some("🗂"))
+            }));
+            let tags: std::collections::BTreeSet<String> = tasks
+                .iter()
+                .flat_map(|task| list(&task["tags"]))
+                .filter_map(|tag| text(&tag))
+                .collect();
+            out.extend(
+                tags.iter()
+                    .map(|tag| item(&format!("+{tag}"), None, Some("🏷"))),
+            );
+            if command == JsonCommand::TaskChanges {
+                out.extend(
+                    tags.iter()
+                        .map(|tag| item(&format!("-{tag}"), None, Some("❌"))),
+                );
+            }
+            out
+        }
+    }
+}
+
+/// `rustup toolchain list` lines look like
+/// `stable-x86_64-unknown-linux-gnu (active, default)` or `nightly-...
+/// (installed)`. The status annotation is not part of the toolchain name, so
+/// the suggestion is the name with any trailing ` (…)` dropped. Upstream also
+/// offers the deduplicated short names (`stable`, `nightly`); we emit those
+/// first, then the full names, mirroring that ordering.
+fn rustup_toolchains_to_suggestions(raw: Vec<String>) -> Vec<Suggestion> {
+    let toolchains: Vec<String> = raw
+        .iter()
+        .filter_map(|line| installed_toolchain(line))
+        .map(String::from)
+        .collect();
+    let short: Vec<String> = toolchains
+        .iter()
+        .map(|toolchain| toolchain_channel(toolchain).to_string())
+        .collect();
+
+    let mut names: Vec<String> = Vec::new();
+    for name in short.iter().chain(toolchains.iter()) {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+
+    names
+        .into_iter()
+        .map(|name| Suggestion {
+            name,
+            suggestion_type: SuggestionType::Arg,
+            priority: Some(60),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// `rustup target list` lines look like `x86_64-unknown-linux-gnu (installed)`
+/// or a bare triple for one that is not installed. The triple is the
+/// suggestion; the `(installed)` marker becomes its description so the list
+/// still shows which targets are present.
+fn rustup_targets_to_suggestions(raw: Vec<String>) -> Vec<Suggestion> {
+    let mut seen = std::collections::BTreeSet::new();
+    raw.into_iter()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let (name, desc) = split_trailing_parenthetical(line);
+            if name.is_empty() || !seen.insert(name.clone()) {
+                return None;
+            }
+            let installed = desc.as_deref() == Some("installed");
+            Some(Suggestion {
+                name,
+                description: installed.then(|| "installed".to_string()),
+                suggestion_type: SuggestionType::Arg,
+                priority: Some(60),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+/// `tailscale status --json` prints one JSON object:
+/// `{"Self":{...},"Peer":{"node":{"DNSName":"a.b.c","HostName":...,"OS":...}}}`.
+/// Each peer's short DNS name is a host; the `:port` form (`tailscale file cp`)
+/// appends the literal `:`. Without this the single blob line would reach the
+/// user as one unusable suggestion.
+fn tailscale_hosts_to_suggestions(raw: &[String], append: &str) -> Vec<Suggestion> {
+    let blob = raw.join("\n");
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&blob) else {
+        return Vec::new();
+    };
+    let Some(peers) = value.get("Peer").and_then(|p| p.as_object()) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out: Vec<Suggestion> = Vec::new();
+    for peer in peers.values() {
+        let Some(dns) = peer.get("DNSName").and_then(|d| d.as_str()) else {
+            continue;
+        };
+        let short = dns.split('.').next().unwrap_or(dns).to_string();
+        if short.is_empty() || !seen.insert(short.clone()) {
+            continue;
+        }
+        out.push(Suggestion {
+            name: format!("{short}{append}"),
+            description: peer
+                .get("HostName")
+                .and_then(|h| h.as_str())
+                .map(String::from)
+                .or_else(|| peer.get("OS").and_then(|o| o.as_str()).map(String::from)),
+            suggestion_type: SuggestionType::Arg,
+            priority: Some(60),
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// Split a `name (annotation)` line into `("name", Some("annotation"))`; a
+/// line with no trailing parenthetical yields `("line", None)`.
+fn split_trailing_parenthetical(line: &str) -> (String, Option<String>) {
+    let open = line.rfind('(');
+    if let Some(i) = open
+        && line.ends_with(')')
+        && i > 0
+    {
+        let name = line[..i].trim().to_string();
+        let annotation = line[i + 1..line.len() - 1].trim().to_string();
+        (name, Some(annotation))
+    } else {
+        (line.trim().to_string(), None)
     }
 }
 
@@ -2073,13 +2710,14 @@ fn json_value_to_suggestions(v: &serde_json::Value) -> Vec<Suggestion> {
                     ..Default::default()
                 }),
                 serde_json::Value::Object(obj) => {
-                    let name = obj.get("name")?.as_str()?.to_string();
+                    // Go programs often capitalize their field names.
+                    let field = |lower: &str, upper: &str| {
+                        let value = obj.get(lower).or_else(|| obj.get(upper))?;
+                        value.as_str().map(String::from)
+                    };
                     Some(Suggestion {
-                        name,
-                        description: obj
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .map(String::from),
+                        name: field("name", "Name")?,
+                        description: field("description", "Description"),
                         suggestion_type: SuggestionType::Arg,
                         priority: Some(60),
                         ..Default::default()
@@ -3101,6 +3739,98 @@ mod tests {
         assert_eq!(names, vec!["pkg-a", "pkg-b"]);
     }
 
+    /// #200: `rustup toolchain list` appends a status annotation
+    /// (`stable-… (active, default)`). The suggestion is the name with the
+    /// trailing ` (…)` dropped, plus the deduplicated short names first —
+    /// matching upstream. Pre-fix, `none` left the annotation in the name.
+    #[test]
+    fn rustup_toolchain_lines_drop_status_annotation() {
+        let raw = vec![
+            "stable-x86_64-unknown-linux-gnu (active, default)".to_string(),
+            "nightly-x86_64-unknown-linux-gnu (installed)".to_string(),
+            "1.75.0-x86_64-unknown-linux-gnu".to_string(),
+        ];
+        let got = apply_pattern(raw, &PostProcessKind::RustupToolchains {});
+        let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
+        // No suggestion carries the annotation.
+        assert!(
+            names.iter().all(|n| !n.contains('(') && !n.contains(")")),
+            "annotation leaked: {names:?}"
+        );
+        // Short names lead, then full names, deduplicated.
+        assert_eq!(
+            names,
+            vec![
+                "stable",
+                "nightly",
+                "1.75.0",
+                "stable-x86_64-unknown-linux-gnu",
+                "nightly-x86_64-unknown-linux-gnu",
+                "1.75.0-x86_64-unknown-linux-gnu"
+            ]
+        );
+    }
+
+    /// #200: `rustup target list` appends ` (installed)` to installed
+    /// triples. The triple is the suggestion; the marker becomes its
+    /// description. Pre-fix, `none` produced `x86_64-… (installed)`.
+    #[test]
+    fn rustup_target_lines_drop_installed_marker() {
+        let raw = vec![
+            "aarch64-unknown-linux-gnu".to_string(),
+            "x86_64-unknown-linux-gnu (installed)".to_string(),
+        ];
+        let got = apply_pattern(raw, &PostProcessKind::RustupTargets {});
+        let by_name = |n: &str| got.iter().find(|s| s.name == n).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(by_name("aarch64-unknown-linux-gnu").description, None);
+        assert_eq!(
+            by_name("x86_64-unknown-linux-gnu").description.as_deref(),
+            Some("installed")
+        );
+        assert!(got.iter().all(|s| !s.name.contains('(')));
+    }
+
+    /// #200: `tailscale status --json` emits one JSON object. Each peer's
+    /// short DNS name becomes a suggestion (description from HostName/OS);
+    /// the `:` form appends for `tailscale file cp`. Pre-fix, `none` offered
+    /// the whole blob as a single suggestion.
+    #[test]
+    fn tailscale_status_json_becomes_peer_hostnames() {
+        let blob = r#"{"Self":{"DNSName":"myhost.tailnet.ts.net","HostName":"myhost","OS":"linux"},"Peer":{"laptop":{"HostName":"laptop","OS":"macos","DNSName":"laptop.tailnet.ts.net"},"srv":{"HostName":"srv","OS":"linux","DNSName":"srv.tailnet.ts.net"}}}"#;
+        let got = apply_pattern(
+            vec![blob.to_string()],
+            &PostProcessKind::TailscaleHosts {
+                append: String::new(),
+            },
+        );
+        let names: Vec<&str> = got.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["laptop", "srv"]);
+        // Self is not a peer, so it is not offered.
+        assert!(!names.contains(&"myhost"));
+        // Descriptions fall back from HostName to OS.
+        assert_eq!(got[0].description.as_deref(), Some("laptop"));
+
+        // The `:port` form appends the literal colon.
+        let colons = apply_pattern(
+            vec![blob.to_string()],
+            &PostProcessKind::TailscaleHosts {
+                append: ":".to_string(),
+            },
+        );
+        let colon_names: Vec<&str> = colons.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(colon_names, vec!["laptop:", "srv:"]);
+
+        // Non-JSON output yields nothing rather than a blob suggestion.
+        let not_json = apply_pattern(
+            vec!["not json".to_string()],
+            &PostProcessKind::TailscaleHosts {
+                append: String::new(),
+            },
+        );
+        assert!(not_json.is_empty());
+    }
+
     /// A fresh, uniquely named directory for one test.
     #[cfg(unix)]
     fn scratch_dir(tag: &str) -> std::path::PathBuf {
@@ -3207,5 +3937,532 @@ mod tests {
             "an endless generator ran for {:?}",
             start.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use crate::test_support::unique_temp_dir;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(String::from).collect()
+    }
+
+    fn names(suggestions: &[Suggestion]) -> Vec<&str> {
+        suggestions.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    fn process(text: &str, kind: PostProcessKind) -> Vec<Suggestion> {
+        apply_pattern(lines(text), &kind)
+    }
+
+    /// #203, #248: the symbolic ref, the worktree marker and the lines that
+    /// name no branch.
+    #[test]
+    fn branch_listings_offer_branches() {
+        let text = "\
+* main
++ feature
+  dev
+  remotes/origin/HEAD -> origin/main
+  remotes/origin/dev
+  remotes/origin/team/topic
+  remotes/origin/HEAD";
+        let checkout = process(text, PostProcessKind::GitBranchList { keep_remote: false });
+        assert_eq!(names(&checkout), ["main", "feature", "dev", "team/topic"]);
+        assert_eq!(checkout[0].priority, Some(100));
+        assert!(checkout[1..].iter().all(|s| s.priority == Some(75)));
+        assert_eq!(
+            names(&process(
+                text,
+                PostProcessKind::GitBranchList { keep_remote: true }
+            )),
+            ["main", "feature", "dev", "origin/dev", "origin/team/topic"]
+        );
+        assert_eq!(
+            names(&process(text, PostProcessKind::GitBranches {})),
+            ["main", "feature", "dev", "origin/dev", "origin/team/topic"]
+        );
+        for current in [
+            "* (no branch, rebasing dev)",
+            "* (HEAD detached at 1a2b3c4)",
+            "* (HEAD losgelöst bei 1a2b3c4)",
+        ] {
+            let text = format!("{current}\n  (odd)");
+            for kind in [
+                PostProcessKind::GitBranchList { keep_remote: false },
+                PostProcessKind::GitBranches {},
+            ] {
+                assert_eq!(names(&process(&text, kind)), ["(odd)"], "{current}");
+            }
+        }
+    }
+
+    /// #198, #252: each command's JSON has its names somewhere else.
+    #[test]
+    fn command_json_finds_the_names() {
+        use JsonCommand::*;
+        let tasks = r#"[
+            {"id":1,"description":"write","status":"pending","project":"home","tags":["a","b"]},
+            {"id":2,"description":"read","status":"waiting","project":"home","tags":["b"]},
+            {"id":0,"description":"done","status":"completed","project":"old","tags":["c"]},
+            {"id":0,"description":"gone","status":"deleted"}
+        ]"#;
+        let cases: [(JsonCommand, &str, &[&str], Option<&str>); 13] = [
+            (
+                AmplifyEnvs,
+                r#"{"envs":["dev","prod"]}"#,
+                &["dev", "prod"],
+                Some("Environment"),
+            ),
+            (
+                AnsiblePlugins,
+                r#"{"ansible.builtin.copy":"Copy files"}"#,
+                &["ansible.builtin.copy"],
+                Some("Copy files"),
+            ),
+            (
+                CargoFeatures,
+                r#"{"name":"pkg","features":{"default":["std","x"],"std":[]}}"#,
+                &["default", "std"],
+                Some("Features: [std, x]"),
+            ),
+            (
+                FigState,
+                r#"{"a.b":true,"c":"d"}"#,
+                &["a.b", "c"],
+                Some("true"),
+            ),
+            (
+                FlyApps,
+                r#"[{"ID":"app","Name":"app","Status":"deployed","Organization":{"Slug":"me"}},{"Name":"other"}]"#,
+                &["app", "other"],
+                Some("Organization: me"),
+            ),
+            (
+                FlyOrgs,
+                r#"{"acme":"Zeta","beta":"Alpha","personal":"Me"}"#,
+                &["personal", "beta", "acme"],
+                Some("Me"),
+            ),
+            (
+                S3Buckets,
+                r#"{"Buckets":[{"Name":"logs","CreationDate":"2024-05-06T07:08:09+00:00"}],"Owner":{"ID":"x"}}"#,
+                &["logs"],
+                Some("Created: 2024-05-06"),
+            ),
+            (
+                SakeCommands,
+                r#"{"groups":{"B":[{"name":"build","description":"Build it"}],"T":[{"name":"test"}]}}"#,
+                &["build", "test"],
+                Some("Build it"),
+            ),
+            (
+                ScarbMembers,
+                r#"{"workspace":{"members":["pkg 0.1.0 (path+file:///pkg)"]}}"#,
+                &["pkg"],
+                None,
+            ),
+            (TaskIds, tasks, &["1", "2"], Some("write")),
+            (
+                TaskFilters,
+                tasks,
+                &["project:home", "+a", "+b", "+c"],
+                Some("2 tasks"),
+            ),
+            (
+                TaskIdsAndFilters,
+                tasks,
+                &["1", "2", "project:home", "+a", "+b", "+c"],
+                Some("write"),
+            ),
+            (
+                TaskChanges,
+                tasks,
+                &["project:home", "+a", "+b", "+c", "-a", "-b", "-c"],
+                Some("2 tasks"),
+            ),
+        ];
+        for (command, json, expected, description) in cases {
+            let got = process(json, PostProcessKind::CommandJson { command });
+            assert_eq!(names(&got), expected, "{command:?}");
+            assert_eq!(got[0].description.as_deref(), description, "{command:?}");
+            for not_expected in ["", "null", "[]", "{}", "Error: not logged in"] {
+                let got = process(not_expected, PostProcessKind::CommandJson { command });
+                assert!(got.is_empty(), "{command:?} / {not_expected}");
+            }
+        }
+        // The general kind, for specs that users write.
+        let go = process(
+            r#"[{"Name":"app","Description":"An app"}]"#,
+            PostProcessKind::JsonParse {},
+        );
+        assert_eq!(names(&go), ["app"]);
+        assert_eq!(go[0].description.as_deref(), Some("An app"));
+    }
+
+    /// #199: as bash, dash and /bin/kill print them.
+    #[test]
+    fn signal_names_are_split_from_their_numbers() {
+        for text in [
+            " 1) SIGHUP\t 2) SIGINT\n63) SIGRTMAX-1\t64) SIGRTMAX\t",
+            "SIGHUP SIGINT\nSIGRTMAX-1 SIGRTMAX",
+        ] {
+            assert_eq!(
+                names(&process(text, PostProcessKind::SignalNames {})),
+                ["SIGHUP", "SIGINT", "SIGRTMAX-1", "SIGRTMAX"]
+            );
+        }
+    }
+
+    /// #200: what rustup prints when there is nothing, and names that have
+    /// more to them than a channel and a target.
+    #[test]
+    fn rustup_listings_offer_only_what_rustup_accepts() {
+        let toolchains = |text| process(text, PostProcessKind::RustupToolchains {});
+        assert!(toolchains("no installed toolchains").is_empty());
+        let got = toolchains(
+            "stable-x86_64-unknown-linux-gnu (active, default)\n\
+             nightly-2026-01-01-x86_64-unknown-linux-gnu\n\
+             my-own-build",
+        );
+        assert_eq!(
+            names(&got),
+            [
+                "stable",
+                "nightly-2026-01-01",
+                "my-own-build",
+                "stable-x86_64-unknown-linux-gnu",
+                "nightly-2026-01-01-x86_64-unknown-linux-gnu",
+            ]
+        );
+        let installed = process(
+            "aarch64-apple-darwin\nx86_64-unknown-linux-gnu (installed)",
+            PostProcessKind::RustupInstalledTargets {},
+        );
+        assert_eq!(names(&installed), ["x86_64-unknown-linux-gnu"]);
+    }
+
+    /// #199: `command` is a shell builtin, not a program.
+    #[test]
+    fn an_argv_that_starts_with_command_runs_the_rest() {
+        let program = |argv: &[&str]| {
+            let argv = argv.iter().map(|a| a.to_string()).collect();
+            let command = build_command(&Invocation::Argv(argv)).unwrap();
+            let words = std::iter::once(command.get_program()).chain(command.get_args());
+            words
+                .map(|w| w.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let got = program(&["command", "some-tool", "-l"]);
+        assert!(got.iter().any(|w| w.ends_with("some-tool")), "{got:?}");
+        assert!(!got.contains(&"command".to_string()), "{got:?}");
+        assert!(program(&["command", "-v", "x"]).contains(&"command".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_ls_lists() {
+        let dir = unique_temp_dir("command-ls");
+        std::fs::create_dir_all(dir.join(".bun-create/mine")).unwrap();
+        let argv = ["command", "ls", "-1", ".bun-create"].map(String::from);
+        let got = run_shell_line(
+            &Invocation::Argv(argv.to_vec()),
+            "\n",
+            5_000,
+            None,
+            dir.to_str().unwrap(),
+        );
+        assert_eq!(got, ["mine"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #172: the pattern is one pattern, whatever is in it.
+    #[test]
+    fn a_glob_is_expanded_without_a_shell() {
+        let dir = unique_temp_dir("glob");
+        std::fs::create_dir_all(dir.join("sub dir/deep")).unwrap();
+        for file in [
+            "a.txt",
+            "with space.txt",
+            ".hidden.txt",
+            "sub dir/inner.txt",
+            "sub dir/deep/x.txt",
+        ] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let cwd = dir.to_str().unwrap();
+        let glob = |pattern: &str| -> Vec<String> {
+            glob_paths(pattern, cwd)
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        };
+        assert_eq!(glob("*.txt"), ["a.txt", "with space.txt"]);
+        assert_eq!(glob("sub dir/*.txt"), ["sub dir/inner.txt"]);
+        assert_eq!(glob("*/*/x.txt"), ["sub dir/deep/x.txt"]);
+        assert_eq!(glob("*.txt; touch injected"), Vec::<String>::new());
+        assert!(!dir.join("injected").exists());
+        assert_eq!(glob(".*.txt"), [".hidden.txt"]);
+        assert_eq!(glob("s*"), ["sub dir"]);
+        assert_eq!(glob("*/"), ["sub dir"]);
+        assert_eq!(glob("a.txt"), ["a.txt"]);
+        assert_eq!(glob("missing"), Vec::<String>::new());
+        assert_eq!(glob(""), Vec::<String>::new());
+        if cfg!(unix) {
+            assert_eq!(glob(&format!("{cwd}/a.*")), [format!("{cwd}/a.txt")]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #169: the shell has not reported its directory yet. Tests run in the
+    /// crate's.
+    #[test]
+    fn an_empty_cwd_is_the_current_directory() {
+        assert_eq!(
+            names(&list_paths("", "Cargo.tom", false, false)),
+            ["Cargo.toml"]
+        );
+        assert_eq!(
+            names(&list_paths("", "src/spec/filt", false, false)),
+            ["src/spec/filter.rs"]
+        );
+        assert_eq!(names(&glob_paths("Cargo.t*", "")), ["Cargo.toml"]);
+    }
+
+    /// #258: entries that cannot match are not turned into suggestions.
+    #[test]
+    fn the_history_template_builds_only_what_can_match() {
+        let arg = Arg {
+            templates: vec![Template::History],
+            ..Default::default()
+        };
+        let history: Vec<String> = (0..10_000)
+            .map(|i| format!("echo {i}"))
+            .chain(["Git status".into(), "ls; git log".into()])
+            .collect();
+        let offered =
+            |prefix: &str| suggestions_for_arg(&arg, ".", prefix, &[], Some(&history), &[]);
+        assert_eq!(names(&offered("git")), ["Git status", "ls; git log"]);
+        assert_eq!(offered("").len(), crate::suggest::MAX_SUGGESTIONS);
+    }
+
+    /// #256: one reply is parsed once, another reply for itself.
+    #[test]
+    fn an_npm_reply_is_parsed_once() {
+        let reply = |json: &str| Arc::new(vec![json.to_string()]);
+        let parses = || NPM_PARSES.with(|parses| parses.get());
+        let first =
+            reply(r#"{"dist-tags":{"latest":"1.2.0"},"versions":{"1.2.0":{},"1.10.0":{}}}"#);
+        for _ in 0..3 {
+            let got = npm_suggestions(&first, Some("pkg"));
+            assert_eq!(names(&got), ["latest", "1.10.0", "1.2.0"]);
+        }
+        assert_eq!(parses(), 1);
+        let search = reply(r#"[{"package":{"name":"left-pad","description":"Pad"}}]"#);
+        assert_eq!(names(&npm_suggestions(&search, None)), ["left-pad"]);
+        assert_eq!(parses(), 2);
+    }
+
+    /// #256: outputs that no caller accepts any more make room.
+    #[test]
+    fn expired_outputs_are_dropped() {
+        let key = |script: &str| CacheKey {
+            command: Invocation::Shell(script.into()),
+            cwd: None,
+            separator: "\n".into(),
+        };
+        let put = |script: &str, age: u64, serves_stale: bool| {
+            let entry = CacheEntry::default();
+            {
+                let mut state = entry.state.lock().unwrap();
+                state.keep = Some(Duration::from_secs(60));
+                state.serves_stale = serves_stale;
+                state.cached = Some(CachedOutput {
+                    at: Instant::now() - Duration::from_secs(age),
+                    values: Arc::new(vec!["x".into()]),
+                });
+            }
+            CACHE.lock().unwrap().insert(key(script), Arc::new(entry));
+        };
+        put("gen-256-expired", 61, false);
+        put("gen-256-fresh", 1, false);
+        put("gen-256-stale", 61, true);
+        let spec = CacheSpec {
+            by_dir: false,
+            ..Default::default()
+        };
+        run_shell_line(
+            &Invocation::Argv(vec!["insh-no-such-program".into()]),
+            "\n",
+            1_000,
+            Some(&spec),
+            ".",
+        );
+        let cache = CACHE.lock().unwrap();
+        assert!(!cache.contains_key(&key("gen-256-expired")));
+        assert!(cache.contains_key(&key("gen-256-fresh")));
+        assert!(cache.contains_key(&key("gen-256-stale")));
+    }
+}
+
+/// How often and for how long generators run while the user types.
+#[cfg(all(test, unix))]
+mod typing_tests {
+    use super::*;
+    use crate::test_support::unique_temp_dir;
+
+    fn script(script: String, cache: Option<CacheSpec>, debounce: bool) -> Arg {
+        Arg {
+            debounce,
+            generators: vec![Generator::Script {
+                input: ScriptInput::Shell { script },
+                split_on: None,
+                post_process: Default::default(),
+                timeout_ms: 10_000,
+                cache,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// One key: a request in a token context, given up after `patience`.
+    fn key(arg: &Arg, cwd: &str, context: u64, patience: Option<Duration>) -> Vec<String> {
+        let request = Cancellation::default();
+        std::thread::scope(|scope| {
+            let typed = scope.spawn(|| {
+                with_token_context(Some(context), || {
+                    with_request(Some(request.clone()), || {
+                        suggestions_for_arg(arg, cwd, "", &[], None, &[])
+                    })
+                })
+            });
+            if let Some(patience) = patience {
+                std::thread::sleep(patience);
+                request.cancel();
+            }
+            let suggestions = typed.join().unwrap();
+            suggestions.into_iter().map(|s| s.name).collect()
+        })
+    }
+
+    fn wait_for(path: &Path) {
+        let start = Instant::now();
+        while !path.exists() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{path:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn runs(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// #254: a generator slower than the typing is not started over by each
+    /// key, with or without a cache policy.
+    #[test]
+    fn keys_in_one_token_share_a_slow_run() {
+        for (context, cache) in [
+            (0x5eed_0254, None),
+            (0x5eed_1254, Some(CacheSpec::default())),
+        ] {
+            let dir = unique_temp_dir("shared-run");
+            let cwd = dir.to_str().unwrap();
+            let arg = script(
+                "echo x >> runs; while [ ! -f release ]; do sleep .02; done; echo ready".into(),
+                cache,
+                false,
+            );
+            for _ in 0..4 {
+                assert!(key(&arg, cwd, context, Some(Duration::from_millis(60))).is_empty());
+            }
+            wait_for(&dir.join("runs"));
+            std::fs::write(dir.join("release"), "").unwrap();
+            assert_eq!(key(&arg, cwd, context, None), ["ready"]);
+            assert_eq!(key(&arg, cwd, context, None), ["ready"]);
+            assert_eq!(runs(&dir), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The other side of #254: a run that nobody comes back for is stopped.
+    #[test]
+    fn an_abandoned_run_is_stopped() {
+        for (context, cache) in [
+            (0x5eed_2254, None),
+            (0x5eed_3254, Some(CacheSpec::default())),
+        ] {
+            let dir = unique_temp_dir("abandoned-run");
+            let cwd = dir.to_str().unwrap();
+            let arg = script(
+                "echo x >> runs; sleep 2.5; echo survived > survived".into(),
+                cache,
+                false,
+            );
+            assert!(key(&arg, cwd, context, Some(Duration::from_millis(50))).is_empty());
+            std::thread::sleep(Duration::from_millis(3_500));
+            assert!(!dir.join("survived").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// #257: a generator that fails is not run again for the same token.
+    #[test]
+    fn a_failure_is_remembered_for_the_token() {
+        for (context, cache) in [
+            (0x5eed_0257, None),
+            (0x5eed_2257, Some(CacheSpec::default())),
+        ] {
+            let dir = unique_temp_dir("failed-run");
+            let cwd = dir.to_str().unwrap();
+            let arg = script("echo x >> runs; exit 1".into(), cache, false);
+            for _ in 0..3 {
+                assert!(key(&arg, cwd, context, None).is_empty());
+            }
+            assert_eq!(runs(&dir), 1);
+            // Another token: the user may have fixed it.
+            assert!(key(&arg, cwd, context + 1, None).is_empty());
+            assert_eq!(runs(&dir), 2);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// #255: a debounced generator waits for a pause in the typing.
+    #[test]
+    fn a_debounced_generator_waits_for_a_pause() {
+        let dir = unique_temp_dir("debounce");
+        let cwd = dir.to_str().unwrap();
+        // Like npm search: another command for each key.
+        let search = |n: u32| {
+            script(
+                format!("echo {n} >> runs; echo result"),
+                Some(CacheSpec::default()),
+                true,
+            )
+        };
+        for n in 0..4 {
+            assert!(
+                key(
+                    &search(n),
+                    cwd,
+                    0x5eed_0255,
+                    Some(Duration::from_millis(20))
+                )
+                .is_empty()
+            );
+        }
+        assert_eq!(key(&search(4), cwd, 0x5eed_0255, None), ["result"]);
+        assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap(), "4\n");
+        // `is complete` has no next key to wait for.
+        let start = Instant::now();
+        assert!(!DEBOUNCED.get());
+        suggestions_for_arg(&search(5), cwd, "", &[], None, &[]);
+        assert_eq!(runs(&dir), 2);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

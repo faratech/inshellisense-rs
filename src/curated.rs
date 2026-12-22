@@ -113,6 +113,93 @@ pub fn patch(spec: &mut Subcommand, name: &str) {
         "python" | "python3" | "node" | "elixir" | "robot" => add_parent_suggestion(spec),
         _ => {}
     }
+    restore_callbacks(spec);
+}
+
+/// Pick the post-processing of generators by the command they run. Upstream
+/// does it in JS callbacks, of which the extractor kept at most "parses JSON".
+/// Many specs share a command, and options take its output as often as
+/// arguments do, so this goes through every argument of every spec.
+fn restore_callbacks(command: &mut Subcommand) {
+    let args = command
+        .args
+        .iter_mut()
+        .chain(command.options.iter_mut().flat_map(|o| &mut o.args));
+    for arg in args {
+        for generator in &mut arg.generators {
+            if let Generator::Script {
+                input: ScriptInput::Argv { argv },
+                post_process,
+                ..
+            } = generator
+                && let Some(inner) =
+                    callback(argv, post_process, &command.names, arg.name.as_deref())
+            {
+                *post_process = PostProcess::Pattern { inner };
+            }
+        }
+    }
+    command.subcommands.iter_mut().for_each(restore_callbacks);
+}
+
+/// What upstream does with the output of `argv` for the argument `arg` of
+/// `command`.
+fn callback(
+    argv: &[String],
+    current: &PostProcess,
+    command: &[String],
+    arg: Option<&str>,
+) -> Option<PostProcessKind> {
+    use crate::spec::model::JsonCommand::*;
+    let is_command = |names: &[&str]| command.iter().any(|name| names.contains(&name.as_str()));
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    if let PostProcess::Pattern {
+        inner: PostProcessKind::JsonParse {},
+    } = current
+    {
+        let command = match argv[..] {
+            ["amplify", "env", "list", "--json"] => AmplifyEnvs,
+            ["ansible-doc", "--list", "--json"] => AnsiblePlugins,
+            ["aws", "s3api", "list-buckets"] => S3Buckets,
+            ["cargo", "read-manifest"] => CargoFeatures,
+            ["fig", "internal", "local-state", ..] => FigState,
+            ["fly" | "flyctl", "apps", "list", "--json"] => FlyApps,
+            ["fly" | "flyctl", "orgs", "list", "--json"] => FlyOrgs,
+            ["sake", "list", "--json"] => SakeCommands,
+            ["scarb", "metadata", ..] => ScarbMembers,
+            ["task", "export"] => match arg {
+                Some("Task") => TaskIds,
+                Some("mods") => TaskChanges,
+                // The root takes the id of a task as well.
+                _ if is_command(&["taskwarrior", "task"]) => TaskIdsAndFilters,
+                _ => TaskFilters,
+            },
+            _ => return None,
+        };
+        return Some(PostProcessKind::CommandJson { command });
+    }
+    if !matches!(current, PostProcess::None {}) {
+        return None;
+    }
+    Some(match argv[..] {
+        ["git", ..] if argv.contains(&"branch") => PostProcessKind::GitBranchList {
+            // These take any revision, but do not look for `x` in the remotes.
+            // `run` is `turbo run --since`.
+            keep_remote: is_command(&["diff", "merge", "reset", "run"]),
+        },
+        ["command", "kill", "-l"] => PostProcessKind::SignalNames {},
+        ["rustup", "toolchain", "list"] => PostProcessKind::RustupToolchains {},
+        // A target that is not installed cannot be removed.
+        ["rustup", "target", "list"] if is_command(&["remove"]) => {
+            PostProcessKind::RustupInstalledTargets {}
+        }
+        ["rustup", "target", "list"] => PostProcessKind::RustupTargets {},
+        ["tailscale", "status", "--json"] => PostProcessKind::TailscaleHosts {
+            // `tailscale file cp <file> <host>:`
+            append: if arg == Some("file or host") { ":" } else { "" }.into(),
+        },
+        _ => return None,
+    })
 }
 
 fn patch_composer(spec: &mut Subcommand) {
@@ -533,9 +620,12 @@ fn patch_make(spec: &mut Subcommand) {
                     // List targets parsed from a Makefile in the cwd; when none
                     // are found, fall back to the candidate makefile names
                     // (matching upstream's `listTargets`).
+                    // A rule may name several targets, and `:=`, `::=` and
+                    // `:::=` assign a variable.
                     script: "t=$({ cat GNUmakefile Makefile makefile; } 2>/dev/null | \
-                             grep -E '^[a-zA-Z0-9][a-zA-Z0-9_.-]*:' | \
-                             sed 's/:.*//' | sort -u); \
+                             awk -F: '/^[a-zA-Z0-9][a-zA-Z0-9_. -]*::?([^:=]|$)/ \
+                             { n = split($1, t, \" \"); \
+                             for (i = 1; i <= n; i++) print t[i] }' | sort -u); \
                              if [ -n \"$t\" ]; then printf '%s\\n' \"$t\"; \
                              else printf 'GNUmakefile\\nmakefile\\n'; fi"
                         .to_string(),
@@ -587,47 +677,19 @@ fn patch_cd(spec: &mut Subcommand) {
     }
 }
 
-/// git: branch-listing generators use `post_process: none` (priority 60 for
-/// every branch). Upstream ranks the current branch at 100 and others at 75.
-/// Swap those generators to the `GitBranchList` post-process (same cleanup,
-/// correct priorities) everywhere a `git branch` listing appears.
+/// git: `-` and `--` come after the branches.
 fn patch_git(spec: &mut Subcommand) {
-    fn walk(sc: &mut Subcommand) {
-        if sc.name() == "checkout"
-            && let Some(arg) = sc.args.first_mut()
-        {
-            for suggestion in &mut arg.suggestions {
-                if matches!(suggestion.name.as_str(), "-" | "--") {
-                    suggestion.priority = Some(40);
-                }
+    for checkout in spec
+        .subcommands
+        .iter_mut()
+        .filter(|s| s.name() == "checkout")
+    {
+        for suggestion in checkout.args.iter_mut().flat_map(|a| &mut a.suggestions) {
+            if matches!(suggestion.name.as_str(), "-" | "--") {
+                suggestion.priority = Some(40);
             }
-        }
-        for arg in &mut sc.args {
-            for g in &mut arg.generators {
-                if let Generator::Script {
-                    input,
-                    post_process,
-                    ..
-                } = g
-                {
-                    let lists_branches = match input {
-                        ScriptInput::Argv { argv } => argv.iter().any(|a| a == "branch"),
-                        ScriptInput::Shell { script } => script.contains(" branch "),
-                        ScriptInput::FnTemplate { .. } => false,
-                    };
-                    if lists_branches && matches!(post_process, PostProcess::None {}) {
-                        *post_process = PostProcess::Pattern {
-                            inner: PostProcessKind::GitBranchList {},
-                        };
-                    }
-                }
-            }
-        }
-        for s in &mut sc.subcommands {
-            walk(s);
         }
     }
-    walk(spec);
 }
 
 fn sub(name: &str, desc: &str) -> Subcommand {
@@ -749,5 +811,320 @@ fn kill() -> Subcommand {
             opt("-l", "List signal names"),
         ],
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::model::Generator;
+
+    /// A `rustup`-shaped spec deserialized exactly like the bundle entry:
+    /// `default` and `target add` args carry `rustup toolchain list` /
+    /// `rustup target list` generators with `post_process: none` (the
+    /// pre-patch bundle shape).
+    fn rustup_spec() -> Subcommand {
+        let json = r#"{
+            "names":["rustup"],
+            "subcommands":[
+                {"names":["default"],"args":{"name":"toolchain","generators":[
+                    {"kind":"script","input":{"kind":"argv","argv":["rustup","toolchain","list"]},"split_on":"\n","post_process":{"kind":"none"},"timeout_ms":5000}
+                ]}},
+                {"names":["target"],"subcommands":[
+                    {"names":["add"],"args":{"name":"target","generators":[
+                        {"kind":"script","input":{"kind":"argv","argv":["rustup","target","list"]},"split_on":"\n","post_process":{"kind":"none"},"timeout_ms":5000}
+                    ]}}
+                ]}
+            ]
+        }"#;
+        let mut spec: Subcommand = serde_json::from_str(json).unwrap();
+        patch(&mut spec, "rustup");
+        spec
+    }
+
+    /// #200: after `patch_rustup`, the `rustup toolchain list` generator uses
+    /// the RustupToolchains pattern (annotation stripping) and the
+    /// `rustup target list` generator uses RustupTargets.
+    #[test]
+    fn patch_rustup_uses_dedicated_patterns() {
+        let spec = rustup_spec();
+        // `rustup default` toolchain arg.
+        let default = &spec
+            .subcommands
+            .iter()
+            .find(|s| s.names == ["default"])
+            .unwrap()
+            .args[0];
+        let toolchain_gen = &default.generators[0];
+        assert!(
+            matches!(
+                toolchain_gen,
+                Generator::Script {
+                    post_process: PostProcess::Pattern {
+                        inner: PostProcessKind::RustupToolchains {}
+                    },
+                    ..
+                }
+            ),
+            "expected RustupToolchains, got {toolchain_gen:?}"
+        );
+        // `rustup target add` target arg.
+        let target = &spec
+            .subcommands
+            .iter()
+            .find(|s| s.names == ["target"])
+            .unwrap()
+            .subcommands[0]
+            .args[0];
+        assert!(
+            matches!(
+                &target.generators[0],
+                Generator::Script {
+                    post_process: PostProcess::Pattern {
+                        inner: PostProcessKind::RustupTargets {}
+                    },
+                    ..
+                }
+            ),
+            "expected RustupTargets, got {:?}",
+            target.generators[0]
+        );
+    }
+
+    /// A `tailscale`-shaped spec deserialized like the bundle: `ip` and
+    /// `file cp` args carry `tailscale status --json` generators with
+    /// `post_process: none`.
+    fn tailscale_spec() -> Subcommand {
+        let json = r#"{
+            "names":["tailscale"],
+            "subcommands":[
+                {"names":["ip"],"args":{"is_optional":true,"generators":[
+                    {"kind":"script","input":{"kind":"argv","argv":["tailscale","status","--json"]},"split_on":"\n","post_process":{"kind":"none"},"timeout_ms":5000}
+                ]}},
+                {"names":["file"],"subcommands":[
+                    {"names":["cp"],"args":[
+                        {"name":"file","templates":["filepaths"]},
+                        {"name":"file or host","is_variadic":true,"generators":[
+                            {"kind":"script","input":{"kind":"argv","argv":["tailscale","status","--json"]},"split_on":"\n","post_process":{"kind":"none"},"timeout_ms":5000},
+                            {"kind":"template","template":"filepaths"}
+                        ]}
+                    ]}
+                ]}
+            ]
+        }"#;
+        let mut spec: Subcommand = serde_json::from_str(json).unwrap();
+        patch(&mut spec, "tailscale");
+        spec
+    }
+
+    /// #200: after `patch_tailscale`, the host generators use
+    /// TailscaleHosts; the `file or host` variant appends the literal `:`.
+    #[test]
+    fn patch_tailscale_uses_dedicated_pattern_with_port_append() {
+        let spec = tailscale_spec();
+        let ip = &spec
+            .subcommands
+            .iter()
+            .find(|s| s.names == ["ip"])
+            .unwrap()
+            .args[0];
+        let inner = match &ip.generators[0] {
+            Generator::Script {
+                post_process: PostProcess::Pattern { inner },
+                ..
+            } => inner.clone(),
+            other => panic!("expected Pattern, got {other:?}"),
+        };
+        assert!(
+            matches!(inner, PostProcessKind::TailscaleHosts { ref append } if append.is_empty()),
+            "ip host should have empty append, got {inner:?}"
+        );
+
+        let cp = &spec
+            .subcommands
+            .iter()
+            .find(|s| s.names == ["file"])
+            .unwrap()
+            .subcommands[0]
+            .args[1];
+        assert_eq!(cp.name.as_deref(), Some("file or host"));
+        let inner = match &cp.generators[0] {
+            Generator::Script {
+                post_process: PostProcess::Pattern { inner },
+                ..
+            } => inner.clone(),
+            other => panic!("expected Pattern, got {other:?}"),
+        };
+        assert!(
+            matches!(inner, PostProcessKind::TailscaleHosts { ref append } if append == ":"),
+            "file-or-host should append ':', got {inner:?}"
+        );
+    }
+
+    /// Every script generator of `spec`, with the path of names to it.
+    fn scripts(spec: &Subcommand) -> Vec<(String, &ScriptInput, &PostProcess)> {
+        fn walk<'a>(
+            command: &'a Subcommand,
+            path: &str,
+            out: &mut Vec<(String, &'a ScriptInput, &'a PostProcess)>,
+        ) {
+            let path = format!("{path} {}", command.name());
+            let options = command.options.iter().flat_map(|option| {
+                let path = format!("{path} {}", option.names[0]);
+                option.args.iter().map(move |arg| (path.clone(), arg))
+            });
+            let args = command.args.iter().map(|arg| (path.clone(), arg));
+            for (path, arg) in args.chain(options) {
+                for generator in &arg.generators {
+                    if let Generator::Script {
+                        input,
+                        post_process,
+                        ..
+                    } = generator
+                    {
+                        out.push((path.trim().to_string(), input, post_process));
+                    }
+                }
+            }
+            for sub in &command.subcommands {
+                walk(sub, &path, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(spec, "", &mut out);
+        out
+    }
+
+    /// #198, #199, #200, #248, #252: in the bundled specs, no generator of
+    /// these commands is left without its callback, wherever it is.
+    #[test]
+    fn bundled_generators_get_their_callbacks() {
+        let registry = crate::spec::Registry::new_with_options(false);
+        let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+        for name in [
+            "amplify",
+            "ansible-doc",
+            "aws/s3api",
+            "cargo",
+            "fig",
+            "fly",
+            "flyctl",
+            "git",
+            "hub",
+            "rustup",
+            "sake",
+            "scarb",
+            "tailscale",
+            "task/taskwarrior",
+            "trap",
+            "turbo",
+            "vsce",
+        ] {
+            let spec = registry.get(name).unwrap_or_else(|| panic!("{name}"));
+            for (path, input, post_process) in scripts(spec) {
+                let ScriptInput::Argv { argv } = input else {
+                    continue;
+                };
+                let command = argv.join(" ");
+                match post_process {
+                    // `cargo metadata` has its packages under `name`.
+                    PostProcess::Pattern {
+                        inner: PostProcessKind::JsonParse {},
+                    } => assert!(command.starts_with("cargo metadata "), "{path}: {command}"),
+                    PostProcess::Pattern { inner } => {
+                        let kind = format!("{inner:?}");
+                        *kinds.entry(kind).or_default() += 1;
+                    }
+                    _ => {
+                        let known = ["rustup ", "tailscale status", "command kill"];
+                        let lists_branches = argv[0] == "git" && argv.iter().any(|a| a == "branch");
+                        assert!(
+                            !lists_branches && !known.iter().any(|k| command.starts_with(k)),
+                            "{path}: {command}"
+                        );
+                    }
+                }
+            }
+        }
+        let count = |kind: &str| {
+            kinds
+                .iter()
+                .filter(|(name, _)| name.starts_with(kind))
+                .map(|(_, count)| count)
+                .sum::<usize>()
+        };
+        assert_eq!(count("CommandJson { command: FlyApps }"), 162);
+        assert_eq!(count("CommandJson { command: S3Buckets }"), 97);
+        assert_eq!(count("CommandJson { command: FlyOrgs }"), 22);
+        assert_eq!(count("CommandJson { command: CargoFeatures }"), 14);
+        assert_eq!(count("CommandJson { command: TaskIds }"), 2);
+        assert_eq!(count("CommandJson { command: TaskChanges }"), 13);
+        assert_eq!(count("CommandJson { command: TaskIdsAndFilters }"), 1);
+        assert_eq!(count("CommandJson { command: TaskFilters }"), 36);
+        assert_eq!(count("RustupToolchains"), 10);
+        assert_eq!(count("RustupTargets"), 3);
+        assert_eq!(count("RustupInstalledTargets"), 1);
+        assert_eq!(count("TailscaleHosts"), 2);
+        assert_eq!(count("SignalNames"), 1);
+        assert_eq!(count("GitBranchList"), 53);
+    }
+
+    /// #248: `git checkout x` finds `x` in a remote; `git merge x` does not.
+    #[test]
+    fn only_checkout_drops_the_remote() {
+        let registry = crate::spec::Registry::new_with_options(false);
+        let mut remotes = std::collections::BTreeMap::new();
+        for (path, _, post_process) in scripts(registry.get("git").unwrap()) {
+            if let PostProcess::Pattern {
+                inner: PostProcessKind::GitBranchList { keep_remote },
+            } = post_process
+            {
+                remotes.insert(path, *keep_remote);
+            }
+        }
+        assert!(!remotes["git checkout"]);
+        for command in ["git diff", "git merge", "git reset"] {
+            assert!(remotes[command], "{command}");
+        }
+    }
+
+    /// #173, #251: every target of a rule, and no variables.
+    #[cfg(unix)]
+    #[test]
+    fn make_offers_the_targets_of_a_makefile() {
+        let mut spec = Subcommand {
+            names: vec!["make".into()],
+            args: vec![Arg::default()],
+            ..Default::default()
+        };
+        patch(&mut spec, "make");
+        let targets = |makefile: &str| {
+            let dir = crate::test_support::unique_temp_dir("make-targets");
+            std::fs::write(dir.join("Makefile"), makefile).unwrap();
+            let cwd = dir.to_str().unwrap();
+            let got = crate::generator::suggestions_for_arg(&spec.args[0], cwd, "", &[], None, &[]);
+            std::fs::remove_dir_all(&dir).unwrap();
+            got.into_iter().map(|s| s.name).collect::<Vec<_>>()
+        };
+        let makefile = "\
+CC:=gcc
+CXX := g++
+LD::=ld
+AR ::= ar
+NM:::=nm
+.PHONY: all
+all: foo bar
+foo bar: dep.o
+\tcc -o $@ x:y
+baz:: qux
+last.one:
+debug: CFLAGS := -g
+$(OUT): x
+";
+        assert_eq!(
+            targets(makefile),
+            ["all", "bar", "baz", "debug", "foo", "last.one"]
+        );
+        assert_eq!(targets("CC:=gcc\n"), ["GNUmakefile", "makefile"]);
     }
 }

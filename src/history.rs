@@ -1,9 +1,8 @@
 //! Shell history loader.
 //!
-//! Reads the active shell's history file (bash, zsh, or fish) and produces a
-//! list of unique commands in recency order, newest first. Continuation lines
-//! are joined so a multi-line entry is one suggestion rather than several
-//! fragments.
+//! Reads the active shell's history file and produces a list of unique
+//! commands in recency order, newest first. Continuation lines are joined so a
+//! multi-line entry is one suggestion rather than several fragments.
 
 use crate::shell::Shell;
 use std::collections::HashSet;
@@ -44,6 +43,8 @@ pub fn load_for(shell: Shell) -> Vec<String> {
         let entries = match shell {
             Shell::Zsh => parse_zsh(&contents),
             Shell::Fish => parse_fish(&contents),
+            Shell::Pwsh | Shell::Powershell => parse_psreadline(&contents),
+            Shell::Nu => parse_nu(&contents),
             _ => parse_posix(&contents),
         };
         // Newest first.
@@ -120,13 +121,9 @@ fn unmetafy(bytes: Vec<u8>) -> Vec<u8> {
 /// bash: one command per line, `\` continues onto the next line. Lines
 /// starting with `#` are timestamps written by `HISTTIMEFORMAT`.
 fn parse_posix(contents: &str) -> Vec<String> {
-    parse_posix_lines(contents.lines())
-}
-
-fn parse_posix_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut out = Vec::new();
     let mut pending: Option<String> = None;
-    for line in lines {
+    for line in contents.lines() {
         if pending.is_none() && (line.trim().is_empty() || line.starts_with('#')) {
             continue;
         }
@@ -154,49 +151,224 @@ fn parse_posix_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String
     out
 }
 
-/// zsh extended history: `: <start>:<elapsed>;<command>`, with `\`
-/// continuations. Plain (non-extended) lines are passed through.
+/// zsh puts a backslash before each newline of an entry, whatever stands in
+/// front of it, and a space after a final backslash.
 fn parse_zsh(contents: &str) -> Vec<String> {
-    // Borrow each command directly instead of constructing a second copy of
-    // the full history file and an intermediate vector of line slices.
-    parse_posix_lines(contents.lines().map(|line| match line.strip_prefix(':') {
-        Some(rest) => rest.split_once(';').map(|(_, cmd)| cmd).unwrap_or(line),
-        None => line,
-    }))
-}
-
-/// fish stores YAML-ish records; the command lives on a `- cmd:` line and may
-/// contain escaped newlines.
-fn parse_fish(contents: &str) -> Vec<String> {
-    contents
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("- cmd:"))
-        .map(|cmd| cmd.trim().replace("\\n", " "))
+    escaped_newline_entries(contents, '\\')
+        .into_iter()
+        .filter_map(|mut entry| {
+            let end = entry.trim_end_matches(' ').len();
+            if end < entry.len() && entry[..end].ends_with('\\') {
+                entry.pop();
+            }
+            let command = zsh_command(&entry);
+            if command.starts_with('#') {
+                return None;
+            }
+            single_line(command, Shell::Zsh)
+        })
         .collect()
 }
 
-fn candidates(shell: Shell) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Ok(hf) = std::env::var("HISTFILE")
-        && !hf.is_empty()
-    {
-        v.push(PathBuf::from(hf));
-    }
-    let Some(home) = crate::paths::home() else {
-        return v;
+/// The command of one zsh entry: `: <start>:<elapsed>;<command>` under
+/// `EXTENDED_HISTORY`, the bare command otherwise. A bare command that starts
+/// with `:` is written as `\:`.
+fn zsh_command(entry: &str) -> &str {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let extended = || {
+        let (start, rest) = entry.strip_prefix(':')?.split_once(':')?;
+        let (elapsed, command) = rest.split_once(';')?;
+        (number(start.trim_start()) && number(elapsed)).then_some(command)
     };
-    match shell {
-        Shell::Zsh => v.push(home.join(".zsh_history")),
-        Shell::Fish => {
-            let base = crate::paths::config_dir()
-                .map(|c| c.join("fish"))
-                .unwrap_or_else(|| home.join(".config/fish"));
-            v.push(base.join("fish_history"));
-            v.push(home.join(".local/share/fish/fish_history"));
+    extended().unwrap_or_else(|| {
+        entry
+            .strip_prefix('\\')
+            .filter(|rest| rest.starts_with(':'))
+            .unwrap_or(entry)
+    })
+}
+
+/// fish stores YAML-ish records; the command lives on a `- cmd:` line, with
+/// `\\` for a backslash and `\n` for a newline.
+fn parse_fish(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .filter_map(|line| line.strip_prefix("- cmd:"))
+        .filter_map(|cmd| {
+            let mut entry = String::with_capacity(cmd.len());
+            let mut chars = cmd.trim().chars();
+            while let Some(c) = chars.next() {
+                match (c, chars.clone().next()) {
+                    ('\\', Some('n')) => entry.push('\n'),
+                    ('\\', Some('\\')) => entry.push('\\'),
+                    _ => {
+                        entry.push(c);
+                        continue;
+                    }
+                }
+                chars.next();
+            }
+            single_line(&entry, Shell::Fish)
+        })
+        .collect()
+}
+
+/// PSReadLine puts a backtick before each newline of an entry.
+fn parse_psreadline(contents: &str) -> Vec<String> {
+    escaped_newline_entries(contents, '`')
+        .iter()
+        .filter_map(|entry| single_line(entry, Shell::Pwsh))
+        .collect()
+}
+
+/// Nushell writes a newline within an entry as `<\n>`. It has no line
+/// continuation, so such an entry is never one line.
+fn parse_nu(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.contains("<\\n>"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Split into entries whose inner newlines are written as `escape` + newline.
+fn escaped_newline_entries(contents: &str, escape: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut lines = contents.lines();
+    while let Some(first) = lines.next() {
+        let mut entry = first.to_string();
+        while entry.ends_with(escape) {
+            entry.pop();
+            let Some(next) = lines.next() else {
+                break;
+            };
+            entry.push('\n');
+            entry.push_str(next);
         }
-        _ => v.push(home.join(".bash_history")),
+        out.push(entry);
     }
-    v
+    out
+}
+
+/// `entry` as the one line it is offered as, or `None` when there is none.
+///
+/// An escaped newline only continues the line, so it can go. Any other newline
+/// ends a command or belongs to a string: joining `do echo $i` and `done` with
+/// a space gave a command that prints "done" (#249).
+fn single_line(entry: &str, shell: Shell) -> Option<String> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    if !entry.contains('\n') {
+        return Some(entry.to_string());
+    }
+    let powershell = matches!(shell, Shell::Pwsh | Shell::Powershell);
+    let escape = if powershell { '`' } else { '\\' };
+    let mut out = String::with_capacity(entry.len());
+    let mut quote = None;
+    let mut chars = entry.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            return None;
+        }
+        // Only fish has escapes within single quotes, of `'` and itself.
+        if c == escape && (quote != Some('\'') || shell == Shell::Fish) {
+            match (chars.next(), quote) {
+                (Some('\n'), None) => {
+                    let mut blank = false;
+                    while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {
+                        blank = true;
+                    }
+                    if blank && !out.ends_with([' ', '\t']) {
+                        out.push(' ');
+                    }
+                }
+                (Some('\n'), Some('"')) if !powershell => {}
+                (Some('\n'), _) => return None,
+                (next, _) => {
+                    out.push(c);
+                    out.extend(next);
+                }
+            }
+            continue;
+        }
+        match quote {
+            Some(open) if open == c => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => {}
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+/// Where the shells keep their files.
+struct Places {
+    histfile: Option<PathBuf>,
+    home: Option<PathBuf>,
+    zdotdir: Option<PathBuf>,
+    data: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+fn candidates(shell: Shell) -> Vec<PathBuf> {
+    history_files(
+        shell,
+        Places {
+            histfile: std::env::var_os("HISTFILE")
+                .filter(|file| !file.is_empty())
+                .map(PathBuf::from),
+            home: crate::paths::home(),
+            zdotdir: crate::paths::user_zdotdir(),
+            data: crate::paths::data_dir(),
+            config: crate::paths::config_dir(),
+        },
+    )
+}
+
+/// The history files `shell` itself uses, or none. Everything but zsh and fish
+/// used to get bash's (#250).
+fn history_files(shell: Shell, places: Places) -> Vec<PathBuf> {
+    let Places {
+        histfile,
+        home,
+        zdotdir,
+        data,
+        config,
+    } = places;
+    let under = |dir: Option<PathBuf>, file: &str| dir.map(|dir| dir.join(file));
+    let mut files: Vec<PathBuf> = match shell {
+        Shell::Bash => vec![histfile, under(home, ".bash_history")],
+        Shell::Zsh => vec![
+            histfile,
+            under(zdotdir, ".zsh_history"),
+            under(home, ".zsh_history"),
+        ],
+        // `HISTFILE` means nothing to the others, and may well be bash's.
+        Shell::Fish => vec![under(data, "fish/fish_history")],
+        Shell::Pwsh | Shell::Powershell if cfg!(windows) => vec![under(
+            config,
+            "Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt",
+        )],
+        Shell::Pwsh | Shell::Powershell => {
+            vec![under(data, "powershell/PSReadLine/ConsoleHost_history.txt")]
+        }
+        Shell::Nu => vec![
+            under(config, "nushell/history.txt"),
+            cfg!(target_os = "macos")
+                .then(|| under(home, "Library/Application Support/nushell/history.txt"))
+                .flatten(),
+        ],
+        // xonsh keeps one JSON file per session, and cmd none at all.
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .flatten()
+    .collect();
+    files.dedup();
+    files
 }
 
 /// Most recent modification time across the shell's history files. `Engine`
@@ -257,16 +429,129 @@ mod parse_tests {
                 vec![command.clone(), "git status".into()]
             };
             assert_eq!(parse_posix(&text), expected, "backslashes={count}");
-            let zsh = format!(": 1700000000:0;{command}\ngit status\n");
-            assert_eq!(parse_zsh(&zsh), expected, "zsh backslashes={count}");
         }
     }
 
-    /// zsh's extended format prefixes each entry with `: <start>:<elapsed>;`.
+    /// #164, #249: files as zsh 5.9 writes them, plain and with
+    /// `EXTENDED_HISTORY`, for the same six commands.
     #[test]
-    fn zsh_strips_extended_metadata() {
-        let text = ": 1700000000:0;git status\n: 1700000001:0;cargo build \\\n  --release\n";
-        assert_eq!(parse_zsh(text), vec!["git status", "cargo build --release"]);
+    fn zsh_entries_are_read_the_way_zsh_writes_them() {
+        let plain = r"\: > /tmp/trunc; echo KEEP
+docker run \\
+  --rm alpine
+for i in 1 2\
+do echo $i\
+done
+echo ends\\ 
+echo one\ 
+git status
+";
+        let extended = r": 1797942193:0;: > /tmp/trunc; echo KEEP
+: 1797942193:0;docker run \\
+  --rm alpine
+: 1797942193:12;for i in 1 2\
+do echo $i\
+done
+: 1797942193:0;echo ends\\ 
+: 1797942193:0;echo one\ 
+: 1797942193:0;git status
+";
+        for text in [plain, extended] {
+            assert_eq!(
+                parse_zsh(text),
+                [
+                    ": > /tmp/trunc; echo KEEP",
+                    "docker run --rm alpine",
+                    r"echo ends\\",
+                    r"echo one\",
+                    "git status",
+                ]
+            );
+        }
+        // Not written by zsh, but not extended history either.
+        assert_eq!(
+            parse_zsh(": > /tmp/x; echo KEEP\n"),
+            [": > /tmp/x; echo KEEP"]
+        );
+        assert_eq!(parse_zsh(": a:b; echo KEEP\n"), [": a:b; echo KEEP"]);
+        // Cut short by a crash.
+        assert_eq!(parse_zsh("echo a\\"), ["echo a"]);
+    }
+
+    #[test]
+    fn multi_line_entries_are_joined_only_where_that_is_the_same_command() {
+        let line = |entry: &str, shell| single_line(entry, shell);
+        let is = |s: &str| Some(s.to_string());
+        for shell in [Shell::Zsh, Shell::Fish] {
+            assert_eq!(line("ls \\\n  -la", shell), is("ls -la"));
+            assert_eq!(line("ls\\\n -la", shell), is("ls -la"));
+            assert_eq!(line("echo pa\\\nth", shell), is("echo path"));
+            assert_eq!(line("echo \"a\\\n b\"", shell), is("echo \"a b\""));
+            assert_eq!(line("echo it\\'s \\\nx", shell), is("echo it\\'s x"));
+            assert_eq!(line("echo 'a\\\nb'", shell), None);
+            assert_eq!(line("echo 'a\nb'", shell), None);
+            assert_eq!(line("a\nb", shell), None);
+        }
+        // An escaped quote ends no string in fish, and starts none.
+        assert_eq!(
+            line("echo 'it\\'s' \\\nx", Shell::Fish),
+            is("echo 'it\\'s' x")
+        );
+        assert_eq!(line("ls `\n  -Force", Shell::Pwsh), is("ls -Force"));
+        assert_eq!(line("echo \"a`\nb\"", Shell::Pwsh), None);
+        assert_eq!(line(" \n ", Shell::Zsh), None);
+    }
+
+    #[test]
+    fn psreadline_and_nu_entries() {
+        let text = "Get-ChildItem\nls ``\n  -Force\nif ($x) {`\n  1`\n}\ncd C:\\\n";
+        assert_eq!(
+            parse_psreadline(text),
+            ["Get-ChildItem", "ls -Force", "cd C:\\"]
+        );
+        assert_eq!(
+            parse_nu("ls\ndef f [] {<\\n>  1<\\n>}\n\nopen a.json\n"),
+            ["ls", "open a.json"]
+        );
+    }
+
+    /// #166, #250: every shell reads its own history, or none.
+    #[test]
+    fn each_shell_has_its_own_history_file() {
+        let files = |shell, histfile: Option<&str>| -> Vec<String> {
+            let dir = |dir: &str| Some(PathBuf::from(dir));
+            let places = Places {
+                histfile: histfile.map(PathBuf::from),
+                home: dir("home"),
+                zdotdir: dir("zdot"),
+                data: dir("data"),
+                config: dir("config"),
+            };
+            history_files(shell, places)
+                .iter()
+                .map(|file| file.to_str().unwrap().replace('\\', "/"))
+                .collect()
+        };
+        assert_eq!(files(Shell::Bash, None), ["home/.bash_history"]);
+        assert_eq!(
+            files(Shell::Zsh, None),
+            ["zdot/.zsh_history", "home/.zsh_history"]
+        );
+        for shell in [Shell::Bash, Shell::Zsh] {
+            assert_eq!(files(shell, Some("custom"))[0], "custom");
+        }
+        // An exported HISTFILE is for the shell that exported it.
+        let histfile = Some("home/.bash_history");
+        assert_eq!(files(Shell::Fish, histfile), ["data/fish/fish_history"]);
+        let powershell = if cfg!(windows) {
+            "config/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt"
+        } else {
+            "data/powershell/PSReadLine/ConsoleHost_history.txt"
+        };
+        assert_eq!(files(Shell::Pwsh, histfile), [powershell]);
+        assert_eq!(files(Shell::Powershell, histfile), [powershell]);
+        assert_eq!(files(Shell::Nu, histfile)[0], "config/nushell/history.txt");
+        assert!(files(Shell::Xonsh, histfile).is_empty());
     }
 
     #[test]
@@ -309,5 +594,23 @@ mod parse_tests {
     fn fish_reads_cmd_records() {
         let text = "- cmd: git status\n  when: 1700000000\n- cmd: cargo test\n  when: 1700000001\n";
         assert_eq!(parse_fish(text), vec!["git status", "cargo test"]);
+    }
+
+    /// #165, #249: a file as fish 4.9 writes it.
+    #[test]
+    fn fish_escapes_are_decoded_once() {
+        let text = r"- cmd: printf 'a\\nb'
+  when: 1797941900
+- cmd: for i in 1 2\n echo hi\nend
+  when: 1797941900
+- cmd: echo C:\\Users
+  when: 1797941900
+- cmd: ls \\\n  -la
+  when: 1797941900
+";
+        assert_eq!(
+            parse_fish(text),
+            [r"printf 'a\nb'", r"echo C:\Users", "ls -la"]
+        );
     }
 }

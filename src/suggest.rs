@@ -11,7 +11,7 @@ use crate::history;
 use crate::shell::Shell;
 use crate::spec::{
     self, Registry,
-    filter::matches,
+    filter::{ci_starts_with, matches, path_match},
     model::{Arg, FilterStrategy, Opt, Subcommand, Suggestion, SuggestionType},
     parser::CommandToken,
     resolver::{self, ResolveResult},
@@ -201,11 +201,10 @@ impl Engine {
             let results = self.top_level_name_matches(cmd);
             // Add matching aliases (priority 100, type Shortcut), sorted alphabetically.
             let mut alias_results = Vec::new();
-            let partial_lc = cmd.to_lowercase();
             let mut sorted_aliases: Vec<_> = self.aliases.iter().collect();
             sorted_aliases.sort_by_key(|(k, _)| *k);
             for (name, value) in sorted_aliases {
-                if name.to_lowercase().starts_with(&partial_lc) {
+                if ci_starts_with(name, cmd) {
                     alias_results.push(Suggestion {
                         name: name.clone(),
                         description: Some(value.clone()),
@@ -484,7 +483,6 @@ impl Engine {
         if partial.is_empty() {
             return Vec::new();
         }
-        let partial_lc = partial.to_lowercase();
         let mut out: Vec<Suggestion> = Vec::new();
         for name in self.registry.names_shared().iter() {
             // Skip nested path-keys like `aws/ec2` — those are
@@ -492,7 +490,7 @@ impl Engine {
             if name.contains('/') {
                 continue;
             }
-            if !name.to_lowercase().starts_with(&partial_lc) {
+            if !ci_starts_with(name, partial) {
                 continue;
             }
             // Root facts only: `get()` parsed every matching spec (and
@@ -542,7 +540,7 @@ fn filter_and_rank(
             SuggestionType::Folder | SuggestionType::File
         ) {
             let (_, base) = generator::split_path_prefix(&c.name);
-            return base.to_lowercase().contains(&path_query);
+            return path_match(&base.to_lowercase(), &path_query).is_some();
         }
         if matches(
             strategy,
@@ -599,13 +597,7 @@ fn rank_matching_paths(candidates: &mut [Suggestion], partial: &str, query: &str
                 }
                 let (_, base) = generator::split_path_prefix(&candidate.name);
                 let folded = base.to_lowercase();
-                let quality = if folded == query {
-                    0
-                } else if folded.starts_with(query) {
-                    1
-                } else {
-                    2
-                };
+                let quality = path_match(&folded, query);
                 Some((
                     index,
                     (quality, base.chars().count(), folded, base.to_owned()),
@@ -637,12 +629,10 @@ fn partial_matches_option(result: &ResolveResult<'_>, partial: &str) -> bool {
     if partial.is_empty() {
         return false;
     }
-    let needle = partial.to_lowercase();
-    result.persistent_options.iter().any(|opt| {
-        opt.names
-            .iter()
-            .any(|name| name.to_lowercase().starts_with(&needle))
-    })
+    result
+        .persistent_options
+        .iter()
+        .any(|opt| opt.names.iter().any(|name| ci_starts_with(name, partial)))
 }
 
 fn shell_command_override(shell: Option<Shell>, cmd: &str) -> Option<Subcommand> {
@@ -829,11 +819,7 @@ fn pick_primary(names: &[String], partial: &str) -> Option<String> {
         return Some(longest.clone());
     }
     // First name whose case-insensitive prefix matches the partial.
-    let p = partial.to_lowercase();
-    names
-        .iter()
-        .find(|n| n.to_lowercase().starts_with(&p))
-        .cloned()
+    names.iter().find(|n| ci_starts_with(n, partial)).cloned()
 }
 
 #[allow(dead_code)]
@@ -854,7 +840,7 @@ fn type_rank(t: SuggestionType) -> u8 {
 /// generator printing a million lines otherwise sends every one of them to the
 /// UI thread on each keystroke (and through `is complete`); nobody pages that
 /// far through a popup.
-const MAX_SUGGESTIONS: usize = 5_000;
+pub(crate) const MAX_SUGGESTIONS: usize = 5_000;
 
 /// Drop later duplicates by name and keep at most `MAX_SUGGESTIONS`, in rank
 /// order.
@@ -1160,6 +1146,51 @@ mod resolution_tests {
             registry.insert(serde_json::from_str(spec).unwrap());
         }
         Engine::new(registry, Vec::new())
+    }
+
+    /// #184: wildcards in a file name match as the shell expands them.
+    #[test]
+    fn a_partial_with_wildcards_offers_the_files_it_matches() {
+        let dir = crate::test_support::unique_temp_dir("wildcards");
+        std::fs::create_dir(dir.join("docs")).unwrap();
+        for file in [
+            "CHANGELOG.md",
+            "Cargo.toml",
+            "README.md",
+            "notes[1].txt",
+            "docs/a.md",
+        ] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let mut registry = Registry::default();
+        registry.insert(Subcommand {
+            names: vec!["show".into()],
+            args: vec![Arg {
+                templates: vec![crate::spec::model::Template::Filepaths],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let engine = Engine::new(registry, Vec::new());
+        let offered = |partial: &str| {
+            let line = format!("show {partial}");
+            engine
+                .suggest_blob_with_token(&line, dir.to_str().unwrap())
+                .0
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered("*.md"), ["README.md", "CHANGELOG.md"]);
+        assert_eq!(offered("READ*"), ["README.md"]);
+        assert_eq!(offered("R*D"), ["README.md"]);
+        assert_eq!(offered("c?*.t"), ["Cargo.toml"]);
+        assert_eq!(offered("[a-c]*"), ["Cargo.toml", "CHANGELOG.md"]);
+        assert_eq!(offered("docs/*"), ["docs/a.md"]);
+        assert_eq!(offered("notes[1"), ["notes[1].txt"]);
+        assert_eq!(offered("READ"), ["README.md"]);
+        assert_eq!(offered("*.rs"), Vec::<String>::new());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn names(engine: &Engine, line: &str) -> Vec<String> {

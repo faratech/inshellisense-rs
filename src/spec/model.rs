@@ -232,10 +232,65 @@ pub enum PostProcessKind {
     /// First whitespace token becomes the suggestion name, the remainder
     /// becomes its description (e.g. `ps -o pid=,comm=` → `{1234: systemd}`).
     FirstTokenRest {},
-    /// `git branch` listing: strip the leading `* ` current-branch marker
-    /// (same cleanup as `none`) but rank the current branch at priority 100
-    /// and the rest at 75, matching upstream.
-    GitBranchList {},
+    /// `git branch` listing: the branch names, the current branch at priority
+    /// 100 and the rest at 75, matching upstream.
+    ///
+    /// `remotes/origin/x` becomes `x`, which is what `git checkout` wants, or
+    /// `origin/x` with `keep_remote`, for commands that take any revision.
+    GitBranchList {
+        #[serde(default)]
+        keep_remote: bool,
+    },
+    /// `rustup toolchain list`: each line is `<name> (active, default)` /
+    /// `<name> (installed)`; the trailing status annotation is not a toolchain
+    /// name. Strip it and also emit the deduplicated short names
+    /// (`stable` from `stable-x86_64-unknown-linux-gnu`), matching upstream.
+    RustupToolchains {},
+    /// `rustup target list`: each line is `<triple>` or `<triple> (installed)`;
+    /// the triple is the suggestion, the installed marker its description.
+    RustupTargets {},
+    /// `tailscale status --json`: the whole blob is one JSON object
+    /// (`{"Self":{...},"Peer":{"node":{"DNSName":...,"HostName":...,"OS":...}}}`);
+    /// each peer's short DNS name becomes a suggestion (the `:port` form
+    /// appends the literal `:`). The blob itself is never a suggestion.
+    TailscaleHosts {
+        #[serde(default)]
+        append: String,
+    },
+    /// `rustup target list`, installed targets only.
+    RustupInstalledTargets {},
+    /// `kill -l`: signal names between whitespace, numbered as `1) SIGHUP` or
+    /// not.
+    SignalNames {},
+    /// The JSON output of one particular command. `JsonParse` only finds items
+    /// under `name`; upstream has a callback for each of these.
+    CommandJson {
+        command: JsonCommand,
+    },
+}
+
+/// The commands whose JSON output upstream maps with a callback of their own.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonCommand {
+    AmplifyEnvs,
+    AnsiblePlugins,
+    /// The features of a `cargo read-manifest`.
+    CargoFeatures,
+    FigState,
+    FlyApps,
+    FlyOrgs,
+    S3Buckets,
+    SakeCommands,
+    ScarbMembers,
+    /// The ids of a `task export`.
+    TaskIds,
+    /// Its projects and tags.
+    TaskFilters,
+    /// Its ids, projects and tags.
+    TaskIdsAndFilters,
+    /// Its projects and tags, and each tag's removal.
+    TaskChanges,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

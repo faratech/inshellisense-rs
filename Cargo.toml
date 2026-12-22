@@ -46,4 +46,9 @@ default = []
 lto = true
 codegen-units = 1
 strip = true
-opt-level = "s"
+# The binary has to stay below 6 MiB, 4 of which are the specs.
+opt-level = "z"
+
+# Decompressing a spec is what the first completion of a command waits for.
+[profile.release.package.ruzstd]
+opt-level = 3
