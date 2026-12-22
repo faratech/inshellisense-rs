@@ -14,6 +14,7 @@ pub const VK_TAB: u16 = 0x09;
 pub const VK_RETURN: u16 = 0x0D;
 pub const VK_SPACE: u16 = 0x20;
 pub const VK_ESCAPE: u16 = 0x1B;
+pub const VK_MENU: u16 = 0x12; // Alt
 pub const VK_PRIOR: u16 = 0x21; // Page Up
 pub const VK_NEXT: u16 = 0x22; // Page Down
 pub const VK_END: u16 = 0x23;
@@ -119,8 +120,10 @@ fn write_csi_tilde(scratch: &mut [u8], code: u8, param: Option<u8>) -> usize {
 /// can re-encode or extend the result uniformly.
 pub fn vkey_sequence(vk: u16, mods: Modifiers, scratch: &mut [u8]) -> Option<&[u8]> {
     match vk {
+        // Ctrl+Backspace is ^H, which line editors tell apart from Backspace
+        // and bind to deleting a word (#274).
         VK_BACK => {
-            scratch[0] = 0x7f;
+            scratch[0] = if mods.ctrl && !mods.alt { 0x08 } else { 0x7f };
             Some(&scratch[..1])
         }
         // Shift+Tab is backtab; Ctrl+Tab has no standard sequence.
@@ -254,7 +257,9 @@ pub struct KeyEvent {
 ///
 /// The rules this encodes:
 /// - Only key-down strokes produce bytes; key-up records mirror them and
-///   forwarding both doubled every keystroke.
+///   forwarding both doubled every keystroke. The one exception is releasing
+///   Alt after typing a character's number on the keypad: that record alone
+///   carries the character (#273).
 /// - A record carrying neither a virtual key nor a character is synthetic
 ///   terminal noise (the `ENABLE_VIRTUAL_TERMINAL_INPUT` case) and is
 ///   dropped (#24).
@@ -273,7 +278,12 @@ pub fn decode_key_event<'a>(
     scratch: &'a mut [u8; 8],
 ) -> Option<&'a [u8]> {
     if ev.key_down == 0 {
-        return None;
+        if ev.virtual_key_code != VK_MENU || ev.unicode_char == 0 {
+            return None;
+        }
+        let scalar = decode_utf16_unit(pending_surrogate, ev.unicode_char)?;
+        let len = scalar.encode_utf8(&mut scratch[..]).len();
+        return Some(&scratch[..len]);
     }
     let mods = Modifiers::from_control_key_state(ev.control_key_state);
 
@@ -772,5 +782,29 @@ mod tests {
         assert!(!K::Stream.pollable(true));
         assert!(K::Stream.pollable(false));
         assert!(!K::None.pollable(false));
+    }
+
+    /// #273: a character typed as Alt and its number on the keypad arrives
+    /// when Alt is released, and nowhere else.
+    #[test]
+    fn releasing_alt_delivers_the_character_typed_on_the_keypad() {
+        let release = |vk: u16, ch: u16| KeyEvent {
+            key_down: 0,
+            ..key(vk, ch, 0)
+        };
+        assert_eq!(decode(release(VK_MENU, 0xe9)), Some("é".into()));
+        assert_eq!(decode(release(VK_MENU, 0x20ac)), Some("€".into()));
+        // Any other key-up only mirrors its key-down.
+        assert_eq!(decode(release(VK_MENU, 0)), None);
+        assert_eq!(decode(release(0x41, u16::from(b'a'))), None);
+        assert_eq!(decode(release(VK_BACK, 0x08)), None);
+    }
+
+    /// #274: Windows shells bind Ctrl+Backspace to deleting a word.
+    #[test]
+    fn ctrl_backspace_is_not_backspace() {
+        const LEFT_CTRL: u32 = 0x0008;
+        assert_eq!(decode(key(VK_BACK, 0x7f, LEFT_CTRL)), Some(vec![0x08]));
+        assert_eq!(decode(key(VK_BACK, 0x08, 0)), Some(vec![0x7f]));
     }
 }

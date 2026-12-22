@@ -91,6 +91,14 @@ impl Drop for WakeSource {
     }
 }
 
+/// Write to the outer console.
+pub fn write_terminal(data: &[u8]) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    out.write_all(data).ok();
+    out.flush().ok();
+}
+
 impl WindowsPty {
     pub fn spawn(
         _bin: &str,
@@ -740,5 +748,122 @@ mod tests {
         let block = build_env_block(&[]);
         assert_eq!(&block[block.len() - 2..], &[0, 0]);
         assert!(!entries(&block).is_empty());
+    }
+}
+
+/// These drive real shells through ConPTY, which nothing else in the suite
+/// does.
+#[cfg(test)]
+mod conpty_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn spawn(argv: &[&str]) -> WindowsPty {
+        let argv: Vec<_> = argv.iter().map(|arg| arg.to_string()).collect();
+        WindowsPty::spawn(&argv[0], &argv, &[], 30, 100).unwrap()
+    }
+
+    struct Seen {
+        screen: vt100::Parser,
+    }
+
+    impl Seen {
+        fn text(&self) -> String {
+            self.screen.screen().contents()
+        }
+
+        fn wait(&mut self, pty: &WindowsPty, done: impl Fn(&str) -> bool) -> bool {
+            let started = Instant::now();
+            let mut buf = vec![0; 4096];
+            while !done(&self.text()) {
+                if started.elapsed() > Duration::from_secs(30) {
+                    return false;
+                }
+                let n = pty.read_pty(&mut buf);
+                if n > 0 {
+                    self.screen.process(&buf[..n as usize]);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            true
+        }
+    }
+
+    fn seen() -> Seen {
+        Seen {
+            screen: vt100::Parser::new(30, 100, 0),
+        }
+    }
+
+    /// #275: how often does an idle session wake up?
+    #[test]
+    fn idle_session_sleeps() {
+        let pty = spawn(&["cmd.exe", "/Q", "/K", "prompt $G"]);
+        let mut seen = seen();
+        assert!(
+            seen.wait(&pty, |text| text.contains('>')),
+            "{}",
+            seen.text()
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        let mut buf = vec![0; 4096];
+        while pty.read_pty(&mut buf) > 0 {}
+        let started = Instant::now();
+        let (mut polls, mut pty_ready) = (0, 0);
+        while started.elapsed() < Duration::from_secs(1) {
+            let (output, input) = pty.poll(crate::platform::IDLE_POLL_MS);
+            if output {
+                pty_ready += 1;
+                pty.read_pty(&mut buf);
+            }
+            if input {
+                pty.read_stdin(&mut buf);
+            }
+            polls += 1;
+        }
+        eprintln!("idle: {polls} polls in a second, {pty_ready} of them for output");
+        assert!(polls < 60, "{polls} polls, {pty_ready} for output");
+    }
+
+    /// Which byte erases one character? ConPTY turns it into a key press.
+    #[test]
+    fn erase_byte_deletes_one_character() {
+        for (shell, argv, prompt) in [
+            (
+                "powershell",
+                &["powershell.exe", "-NoLogo", "-NoProfile"][..],
+                "> ",
+            ),
+            ("cmd", &["cmd.exe", "/Q", "/K", "prompt $G$S"][..], "> "),
+        ] {
+            for erase in ["\x7f", "\x08"] {
+                let pty = spawn(argv);
+                let mut seen = seen();
+                assert!(
+                    seen.wait(&pty, |text| text.ends_with(prompt.trim_end())
+                        || text.ends_with(prompt)),
+                    "{shell}: {}",
+                    seen.text()
+                );
+                std::thread::sleep(Duration::from_millis(1500));
+                pty.pty_write(b"echo one two");
+                assert!(seen.wait(&pty, |text| text.contains("echo one two")));
+                pty.pty_write(format!("{erase}X").as_bytes());
+                assert!(
+                    seen.wait(&pty, |text| text.contains('X')),
+                    "{}",
+                    seen.text()
+                );
+                std::thread::sleep(Duration::from_millis(300));
+                seen.wait(&pty, |_| true);
+                let text = seen.text();
+                let one = text.contains("echo one twX");
+                eprintln!("{shell}: {erase:?} erased one character: {one}\n{text}");
+                if erase == "\x7f" {
+                    assert!(one, "{shell}: {text}");
+                }
+            }
+        }
     }
 }

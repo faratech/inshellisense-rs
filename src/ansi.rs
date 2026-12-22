@@ -13,6 +13,7 @@ pub const ST: &[u8] = &[ESC, b'\\'];
 pub const OSC_PS: &str = "6973";
 pub const PROMPT_STARTED: &str = "PS";
 pub const PROMPT_ENDED: &str = "PE";
+pub const PROMPT_CONTINUED: &str = "PC";
 pub const CWD: &str = "CWD";
 
 pub const CURSOR_HIDE: &str = "\x1b[?25l";
@@ -33,6 +34,8 @@ pub fn restore_cursor() -> &'static str {
 #[derive(Debug, Clone)]
 pub enum IsEvent {
     PromptStart,
+    /// The start of a prompt for more of the same command (bash's `PS2`).
+    Continuation,
     PromptEnd,
     Cwd(String),
 }
@@ -174,6 +177,7 @@ fn parse_payload(s: &str) -> Option<IsEvent> {
     };
     match tag {
         "PS" => Some(IsEvent::PromptStart),
+        "PC" => Some(IsEvent::Continuation),
         "PE" => Some(IsEvent::PromptEnd),
         "CWD" => Some(IsEvent::Cwd(unescape(rest))),
         // A path the sender could not escape (cmd.exe's `$P`), taken as is.

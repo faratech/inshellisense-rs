@@ -94,6 +94,11 @@ __is_update_prompt() {
         __is_custom_PS1="\[\e]6973;PS\a\]$__is_original_PS1\[\e]6973;PE\a\]"
         PS1="$__is_custom_PS1"
     fi
+	# What is typed at a continuation prompt belongs to the same command.
+	if [[ -z "${__is_custom_PS2:-}" || "$__is_custom_PS2" != "${PS2:-}" ]]; then
+		__is_custom_PS2="\[\e]6973;PC\a\]${PS2:-}\[\e]6973;PE\a\]"
+		PS2="$__is_custom_PS2"
+	fi
 }
 
 __is_prompt_cmd_original() {
