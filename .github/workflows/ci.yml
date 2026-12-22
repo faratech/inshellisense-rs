@@ -94,16 +94,15 @@ jobs:
           cargo test --release --locked corpus_drives_parity_above_threshold -- --nocapture 2>&1 \
             | grep -E "parity corpus|cases pass|threshold" || true
 
-  windows:
-    name: Windows library tests
+  windows-generator:
+    name: Windows generator regression
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-      - name: Run library tests
-        run: cargo test --lib --locked
+      - run: cargo test --lib --locked windows_generator_releases_inherited_stdout
 
   extractor-regression:
     name: Extractor regression

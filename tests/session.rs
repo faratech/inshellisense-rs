@@ -64,6 +64,9 @@ fn start(setup: Setup) -> Option<Session> {
         std::fs::write(path, contents).unwrap();
     };
     write(rc_file, format!("{prompt}{rc}\n"));
+    // Ubuntu's global zshrc otherwise stops to ask a question where its
+    // completion directories belong to somebody else, as on a CI runner.
+    write(".zshenv", "skip_global_compinit=1\n".into());
     if !history.is_empty() {
         write(history_file, history.into());
     }

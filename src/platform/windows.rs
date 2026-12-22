@@ -199,6 +199,13 @@ impl WindowsPty {
             let mut si: STARTUPINFOEXW = mem::zeroed();
             si.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
             si.lpAttributeList = attr_list as _;
+            // Without this the child gets copies of our own standard handles.
+            // Where those are pipes, as under mintty, its output went there
+            // directly and never passed through the pseudo-console.
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+            si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+            si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
 
             let mut pi: PROCESS_INFORMATION = mem::zeroed();
 
