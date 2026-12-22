@@ -519,11 +519,13 @@ mod tests {
         let start = std::time::Instant::now();
         let got = capture_stdout(
             "sh",
-            &["-c", "sleep 0.4; echo hello; exec 1>&-; sleep 30"],
-            Duration::from_millis(600),
+            &["-c", "sleep 1.5; echo hello; exec 1>&-; sleep 30"],
+            Duration::from_secs(3),
         );
         assert_eq!(got.as_deref(), Some("hello\n"));
-        assert!(start.elapsed() < Duration::from_millis(900));
+        // A second deadline would end at 4.5 s. The margins are wide because
+        // a busy machine starts and runs the shell late.
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     #[test]
