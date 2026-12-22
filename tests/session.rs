@@ -79,7 +79,7 @@ fn start(setup: Setup) -> Option<Session> {
         "cd {home:?} && stty iutf8 && exec env -i HOME={home:?} PATH={path:?} SHELL={shell} \
          LANG=C.UTF-8 TERM=xterm-256color INSH_RS_NO_COREUTILS=1 {bin:?} start --shell {shell}",
         path = std::env::var("PATH").unwrap(),
-        bin = std::env::var("IS_UNDER_TEST").unwrap_or(env!("CARGO_BIN_EXE_is").into()),
+        bin = env!("CARGO_BIN_EXE_is"),
     );
     let sh = find_on_path("sh").unwrap();
     let pty = UnixPty::spawn(&sh, &[sh.clone(), "-c".into(), script], &[], rows, cols).unwrap();
@@ -465,6 +465,27 @@ fn accepted_text_keeps_values_attached_and_files_files() {
     s.wait("the file", |s| s.popup() && s.shows("-rf.txt"));
     s.keys("\t");
     s.wait("its path", |s| s.line().starts_with("$ cat ./-rf.txt "));
+}
+
+/// #305: what was typed is erased, and nothing else, before a quoted name is
+/// put in its place.
+#[test]
+fn replacing_a_word_leaves_the_rest_of_the_line() {
+    for shell in ["bash", "zsh", "fish"] {
+        let Some(mut s) = start(Setup {
+            shell,
+            files: &["my file.txt"],
+            ..bash()
+        }) else {
+            continue;
+        };
+        s.keys("cat one my");
+        s.wait("the file", |s| s.popup() && s.shows("my file.txt"));
+        s.keys("\t");
+        s.wait("the quoted name", |s| {
+            s.line().starts_with("$ cat one 'my file.txt'")
+        });
+    }
 }
 
 /// #277: while a line is typed the popup is replaced, not taken away and

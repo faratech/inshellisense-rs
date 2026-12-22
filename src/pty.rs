@@ -2033,7 +2033,7 @@ fn suggestion_ghost(
     let repl = replacement_tail(suggestion, line, partial, shell);
     let mut insert = repl.tail.clone().into_bytes();
     insert.extend(repl.caret_move());
-    let display = if repl.tail.starts_with('\x08') || repl.had_marker {
+    let display = if repl.tail.starts_with(ERASE) || repl.had_marker {
         // Not displayable inline: show the rest of the name instead.
         // Case-insensitive like the engine's filtering (#105): an
         // exact-case strip_prefix lost the ghost for `git CH`.
@@ -2089,6 +2089,10 @@ fn replacement_tail(
     shell_replacement(&path, line, partial, shell)
 }
 
+/// Backspace. Not `\x08`, which ConPTY takes for Ctrl+Backspace: PowerShell and
+/// cmd then delete a word for every character that was to go (#305).
+const ERASE: &str = "\x7f";
+
 /// Given an accepted suggestion and the line so far, the bytes to write into
 /// the shell so the line ends with `insert_value` (or `name`).
 fn shell_replacement(
@@ -2131,7 +2135,7 @@ fn shell_replacement(
         // Otherwise erase the token and rewrite it whole. This is the path a
         // quoted or `--opt=`-split partial takes.
         None => {
-            let mut s = "\x08".repeat(partial.consumed);
+            let mut s = ERASE.repeat(partial.consumed);
             s.push_str(&target);
             s
         }
@@ -3298,7 +3302,7 @@ mod tests {
     #[test]
     fn replacement_backspaces_when_prefix_mismatches() {
         let out = accept(&sug("pull"), "git ch").tail;
-        assert!(out.starts_with("\x08\x08"));
+        assert!(out.starts_with("\x7f\x7f"));
         assert!(out.ends_with("pull"));
     }
 
@@ -3400,7 +3404,7 @@ mod tests {
             ..Default::default()
         };
         let repl = accept(&s, "cat my");
-        assert_eq!(repl.tail, "\x08\x08'my file.txt'");
+        assert_eq!(repl.tail, "\x7f\x7f'my file.txt'");
 
         // An apostrophe in the name is spliced out of the quoted string.
         let s = Suggestion {
@@ -3408,7 +3412,7 @@ mod tests {
             suggestion_type: SuggestionType::File,
             ..Default::default()
         };
-        assert_eq!(accept(&s, "cat o").tail, "\x08'o'\\''brien.txt'");
+        assert_eq!(accept(&s, "cat o").tail, "\x7f'o'\\''brien.txt'");
     }
 
     /// Quoting follows the shell being wrapped. POSIX single-quote rules
@@ -3444,16 +3448,16 @@ mod tests {
 
         // POSIX shells keep the splice; fish accepts it too because a quote
         // outside single quotes escapes there.
-        assert_eq!(spaced(Shell::Bash), "\x08\x08\x08'Program Files'");
-        assert_eq!(apostrophe(Shell::Zsh), "\x08'o'\\''brien.txt'");
+        assert_eq!(spaced(Shell::Bash), "\x7f\x7f\x7f'Program Files'");
+        assert_eq!(apostrophe(Shell::Zsh), "\x7f'o'\\''brien.txt'");
         // PowerShell: single quotes with doubled quotes.
-        assert_eq!(spaced(Shell::Pwsh), "\x08\x08\x08'Program Files'");
-        assert_eq!(apostrophe(Shell::Powershell), "\x08'o''brien.txt'");
+        assert_eq!(spaced(Shell::Pwsh), "\x7f\x7f\x7f'Program Files'");
+        assert_eq!(apostrophe(Shell::Powershell), "\x7f'o''brien.txt'");
         // xonsh strings follow Python rules.
-        assert_eq!(apostrophe(Shell::Xonsh), "\x08'o\\'brien.txt'");
+        assert_eq!(apostrophe(Shell::Xonsh), "\x7f'o\\'brien.txt'");
         // Nushell quotes normally, but has no escape inside single quotes.
-        assert_eq!(spaced(Shell::Nu), "\x08\x08\x08'Program Files'");
-        assert_eq!(apostrophe(Shell::Nu), "\x08\"o'brien.txt\"");
+        assert_eq!(spaced(Shell::Nu), "\x7f\x7f\x7f'Program Files'");
+        assert_eq!(apostrophe(Shell::Nu), "\x7f\"o'brien.txt\"");
     }
 
     #[cfg(windows)]
@@ -3469,7 +3473,7 @@ mod tests {
             Some(Shell::Cmd),
         )
         .tail;
-        assert_eq!(spaced, "\x08\x08\x08\"Program Files\"");
+        assert_eq!(spaced, "\x7f\x7f\x7f\"Program Files\"");
     }
 
     /// Plain names stay unquoted, and `insert_value` is spec-authored shell
@@ -3500,7 +3504,7 @@ mod tests {
 
     #[test]
     fn replacement_divergent_backspaces_all() {
-        assert_eq!(accept(&sug("status"), "git xyz").tail, "\x08\x08\x08status");
+        assert_eq!(accept(&sug("status"), "git xyz").tail, "\x7f\x7f\x7fstatus");
     }
 
     #[test]
@@ -3690,7 +3694,7 @@ mod tests {
         // …but accepting it rewrites the token quoted, like popup accept.
         let mut pending = Some(ghost);
         let wrote = press(b"\x1b[C", false, &mut pending, &mut PopupMode::Hidden, &[]);
-        assert_eq!(wrote, b"\x08'a b.txt'");
+        assert_eq!(wrote, b"\x7f'a b.txt'");
     }
 
     fn keys(units: &[StdinUnit]) -> Vec<&[u8]> {
@@ -3822,7 +3826,7 @@ mod tests {
         assert!(!ghost.display.chars().any(char::is_control));
         let mut pending = Some(ghost);
         let wrote = press(b"\x1b[C", false, &mut pending, &mut PopupMode::Hidden, &[]);
-        assert_eq!(wrote, b"\x08'a bid[2J'");
+        assert_eq!(wrote, b"\x7f'a bid[2J'");
 
         // Popup accept.
         let mut mode = PopupMode::Visible { cursor: 0 };
@@ -3844,17 +3848,17 @@ mod tests {
             external: true,
             ..Default::default()
         };
-        assert_eq!(accept(&branch, "git checkout fe").tail, "\x08\x08'feat;id'");
+        assert_eq!(accept(&branch, "git checkout fe").tail, "\x7f\x7f'feat;id'");
         assert_eq!(
             accept_as(&branch, "git checkout fe", Some(Shell::Pwsh)).tail,
-            "\x08\x08'feat;id'"
+            "\x7f\x7f'feat;id'"
         );
 
         let line = "git checkout fe";
         let ghost =
             suggestion_ghost(&branch, line, &current_partial(line), Some(Shell::Bash)).unwrap();
         assert_eq!(ghost.display, "at;id");
-        assert_eq!(ghost.insert, b"\x08\x08'feat;id'");
+        assert_eq!(ghost.insert, b"\x7f\x7f'feat;id'");
 
         let mut mode = PopupMode::Visible { cursor: 0 };
         let wrote = press(
@@ -4020,7 +4024,7 @@ mod tests {
             ..sug(name)
         };
         assert_eq!(accept(&file("-rf.txt"), "cat ").tail, "./-rf.txt");
-        assert_eq!(accept(&file("-rf.txt"), "cat -r").tail, "\x08\x08./-rf.txt");
+        assert_eq!(accept(&file("-rf.txt"), "cat -r").tail, "\x7f\x7f./-rf.txt");
         assert_eq!(accept(&file("-a b"), "cat ").tail, "'./-a b'");
         assert_eq!(accept(&file("dir/-x"), "cat ").tail, "dir/-x");
         assert_eq!(accept(&file("=ls"), "cat ").tail, "'=ls'");
@@ -4033,6 +4037,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ghost.display, "f.txt");
-        assert_eq!(ghost.insert, b"\x08\x08./-rf.txt");
+        assert_eq!(ghost.insert, b"\x7f\x7f./-rf.txt");
     }
 }
