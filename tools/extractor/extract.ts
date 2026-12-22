@@ -598,7 +598,11 @@ const TOLERANT_SCALAR_FIELDS = new Set([
   // Various rare runtime hooks.
   "isCommand",
   "filterTerm",
+  // A string is kept, see toRustGenerator.
   "getQueryTerm",
+  // Says when to run a generator again. We decide that ourselves, so a
+  // function here is no reason to lose the generator (#295).
+  "trigger",
   "shouldRedraw",
 ]);
 
@@ -872,6 +876,7 @@ function toRustArg(x: any): any {
         if (typeof s.priority === "number") sug.priority = clamp0_100(s.priority);
         if (typeof s.insertValue === "string") sug.insert_value = s.insertValue;
         if (typeof s.displayName === "string") sug.display_name = s.displayName;
+        if (s.hidden === true) sug.hidden = true;
         sugs.push(sug);
       }
     }
@@ -912,6 +917,9 @@ function toRustGenerator(g: any): any {
     ? pp.__post_process_kind
     : { kind: "none" };
   const cache = toRustCache(g.cache);
+  // As a string it separates items: only the text after the last one is what
+  // the suggestions complete, as in `--features a,b`.
+  const query_term = typeof g.getQueryTerm === "string" && g.getQueryTerm ? g.getQueryTerm : undefined;
 
   if (g.script != null && !g.__fn) {
     if (typeof g.script === "string") {
@@ -922,6 +930,7 @@ function toRustGenerator(g: any): any {
         post_process: ppDesc,
         timeout_ms: typeof g.scriptTimeout === "number" ? g.scriptTimeout : 5000,
         cache,
+        query_term,
       };
     }
     if (Array.isArray(g.script) && g.script.every((s: any) => typeof s === "string")) {
@@ -932,6 +941,7 @@ function toRustGenerator(g: any): any {
         post_process: ppDesc,
         timeout_ms: typeof g.scriptTimeout === "number" ? g.scriptTimeout : 5000,
         cache,
+        query_term,
       };
     }
   }

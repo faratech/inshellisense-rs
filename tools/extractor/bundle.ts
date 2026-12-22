@@ -5,10 +5,12 @@
  *
  * Usage:
  *   npm run bundle -- <input> [output]
+ *   npm run bundle -- --unpack <bundle.bin> <output.json>
  *
  * <input> is one JSON object mapping each registry key (`git`, `aws/ec2`)
  * to its spec — plain (`bundle.json`) or zstd-compressed
  * (`bundle.json.zst`). [output] defaults to ../../specs-data/bundle.bin.
+ * --unpack is the way back, to compare a new extraction with what is shipped.
  *
  * Layout (all integers little-endian u32):
  *   "ISHBNDL1"
@@ -16,7 +18,7 @@
  *   index: one zstd frame of JSON
  *     { "version": 1,
  *       "frames": [[offset, compressedLength, rawLength], ...],
- *       "specs": { key: [frame, offset, length, names, icon|null, priority|null] } }
+ *       "specs": { key: [frame, offset, length, names, icon|null, priority|null, hidden] } }
  *   frames: zstd frames of concatenated compact spec JSON; frame offsets are
  *   relative to the end of the index, spec offsets to the start of the
  *   decompressed frame.
@@ -35,7 +37,8 @@ const MAGIC = Buffer.from("ISHBNDL1");
 const FRAME_TARGET = 8 * 1024 * 1024;
 const LEVEL = 22;
 
-type Spec = { names?: string[] | string; icon?: string; priority?: number };
+type Spec = { names?: string[] | string; icon?: string; priority?: number; hidden?: boolean };
+type Entry = [number, number, number, string[], string | null, number | null, boolean];
 
 function compress(raw: Buffer): Buffer {
   const C = zlib.constants;
@@ -67,7 +70,7 @@ export function buildBundle(specs: Record<string, Spec>): Buffer {
   const keys = Object.keys(specs).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const frames: Buffer[] = [];
   const frameMeta: [number, number, number][] = [];
-  const index: Record<string, [number, number, number, string[], string | null, number | null]> = {};
+  const index: Record<string, Entry> = {};
 
   let pending: Buffer[] = [];
   let pendingLength = 0;
@@ -97,6 +100,7 @@ export function buildBundle(specs: Record<string, Spec>): Buffer {
       names,
       typeof spec.icon === "string" ? spec.icon : null,
       typeof spec.priority === "number" ? spec.priority : null,
+      spec.hidden === true,
     ];
     pending.push(json);
     pendingLength += json.length;
@@ -111,7 +115,36 @@ export function buildBundle(specs: Record<string, Spec>): Buffer {
   return Buffer.concat([MAGIC, header, indexPacked, ...frames]);
 }
 
+export function unpackBundle(bundle: Buffer): Record<string, Spec> {
+  if (!bundle.subarray(0, MAGIC.length).equals(MAGIC)) {
+    throw new Error("not a spec bundle");
+  }
+  const start = MAGIC.length + 8;
+  const frameStart = start + bundle.readUInt32LE(MAGIC.length);
+  const index = JSON.parse(zlib.zstdDecompressSync(bundle.subarray(start, frameStart)).toString("utf8")) as {
+    frames: [number, number, number][];
+    specs: Record<string, Entry>;
+  };
+  const frames = index.frames.map(([offset, length]) =>
+    zlib.zstdDecompressSync(bundle.subarray(frameStart + offset, frameStart + offset + length)),
+  );
+  const specs = Object.entries(index.specs).map(([key, [frame, offset, length]]) => [
+    key,
+    JSON.parse(frames[frame].subarray(offset, offset + length).toString("utf8")) as Spec,
+  ]);
+  return Object.fromEntries(specs) as Record<string, Spec>;
+}
+
 function main(argv: string[]): void {
+  if (argv[0] === "--unpack") {
+    const [, bundle, output] = argv;
+    if (!bundle || !output) {
+      console.error("usage: npm run bundle -- --unpack <bundle.bin> <output.json>");
+      process.exit(2);
+    }
+    fs.writeFileSync(output, JSON.stringify(unpackBundle(fs.readFileSync(bundle))));
+    return;
+  }
   const [input, output = path.resolve(process.cwd(), "../../specs-data/bundle.bin")] = argv;
   if (!input) {
     console.error("usage: npm run bundle -- <bundle.json[.zst]> [output]");

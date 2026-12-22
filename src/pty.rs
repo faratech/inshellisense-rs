@@ -4,7 +4,7 @@
 //! renderer after each refresh.
 
 use crate::ansi;
-use crate::config::{Bindings, UiMode};
+use crate::config::{BoundaryAction, Config, UiMode};
 use crate::history;
 use crate::paths;
 use crate::platform::{self, PtyHandle};
@@ -909,7 +909,6 @@ fn run_session(shell: Shell, login: bool, ui_override: Option<UiMode>, test: boo
     // file, which beats the built-in default (Ghost).
     let has_popup = matches!(effective_ui, UiMode::Popup | UiMode::Hybrid);
     let has_ghost = matches!(effective_ui, UiMode::Ghost | UiMode::Hybrid);
-    let bindings: Bindings = cfg.bindings.clone();
     let mut render_cfg = cfg.clone();
     render_cfg.ui = effective_ui;
     let mut renderer = Renderer::with_config(
@@ -1228,12 +1227,11 @@ fn run_session(shell: Shell, login: bool, ui_override: Option<UiMode>, test: boo
                             continue;
                         }
                     };
-                    // Track Up/Down for history-hide behavior (upstream:
-                    // suggestionManager.ts:172-174).
-                    last_stdin_was_history = bytes == b"\x1b[A"
-                        || bytes == b"\x1b[B"
-                        || bytes == b"\x1bOA"
-                        || bytes == b"\x1bOB";
+                    // Going through the shell's history does not bring back a
+                    // dismissed popup, whichever keys do it (#296).
+                    last_stdin_was_history = is_vertical_arrow(bytes)
+                        || cfg.bindings.next_suggestion.matches(bytes)
+                        || cfg.bindings.previous_suggestion.matches(bytes);
                     let effect = handle_stdin(
                         bytes,
                         has_ghost,
@@ -1242,7 +1240,7 @@ fn run_session(shell: Shell, login: bool, ui_override: Option<UiMode>, test: boo
                         &mut popup_mode,
                         &ranked,
                         &ranked_typed,
-                        &bindings,
+                        &cfg,
                         shell,
                         &tracker,
                         &mut renderer,
@@ -1321,7 +1319,7 @@ fn run_session(shell: Shell, login: bool, ui_override: Option<UiMode>, test: boo
                 // Re-arm a dismissed popup on any edit to the line,
                 // UNLESS the change came from Up/Down history navigation
                 // (upstream: suggestionManager.ts:172-174). We detect
-                // history by checking if the last stdin was an arrow key.
+                // history by checking the last key.
                 if popup_mode == PopupMode::Dismissed
                     && state.command != last_cmd_signature
                     && !last_stdin_was_history
@@ -1597,7 +1595,7 @@ fn handle_stdin(
     // The text `ranked` was computed from. Suggestions are produced off the
     // event loop, so they can lag the line by a tick.
     ranked_typed: &str,
-    bindings: &Bindings,
+    cfg: &Config,
     // The shell being wrapped — decides how an accepted filesystem
     // suggestion is quoted (POSIX splice vs PowerShell/cmd rules).
     shell: Shell,
@@ -1608,6 +1606,8 @@ fn handle_stdin(
     submitting: &mut bool,
     ranked_partial: &Partial,
 ) -> InputEffect {
+    let bindings = &cfg.bindings;
+    let leaves_menu = cfg.suggestion_boundary_action == BoundaryAction::Exit;
     // Ghost-accept (right / End / Ctrl-E).
     if has_ghost
         && GHOST_ACCEPT_KEYS.contains(&bytes)
@@ -1622,16 +1622,30 @@ fn handle_stdin(
     }
     // Popup key interception.
     if has_popup && let PopupMode::Visible { cursor } = *popup_mode {
-        if !ranked.is_empty() && bindings.next_suggestion.matches(bytes) {
-            *popup_mode = PopupMode::Visible {
-                cursor: (cursor + 1).min(ranked.len() - 1),
+        let next = bindings.next_suggestion.matches(bytes);
+        if !ranked.is_empty() && (next || bindings.previous_suggestion.matches(bytes)) {
+            let last = ranked.len() - 1;
+            let at = cursor.min(last);
+            let cursor = match (next, cfg.suggestion_boundary_action) {
+                (true, _) if at < last => at + 1,
+                (false, _) if at > 0 => at - 1,
+                (_, BoundaryAction::Wait) => at,
+                (_, BoundaryAction::Wrap) => last - at,
+                (_, BoundaryAction::Exit) => {
+                    // What the shell now takes from its history is not to be
+                    // completed until the user edits it.
+                    renderer.clear(out).ok();
+                    *popup_mode = PopupMode::Dismissed;
+                    *pending_tail = None;
+                    pty.pty_write(bytes);
+                    return if is_cursor_navigation(bytes) {
+                        InputEffect::ForwardedNavigation
+                    } else {
+                        InputEffect::Forwarded
+                    };
+                }
             };
-            return InputEffect::UiOnly;
-        }
-        if !ranked.is_empty() && bindings.previous_suggestion.matches(bytes) {
-            *popup_mode = PopupMode::Visible {
-                cursor: cursor.saturating_sub(1),
-            };
+            *popup_mode = PopupMode::Visible { cursor };
             return InputEffect::UiOnly;
         }
         if !ranked.is_empty() && bindings.accept_suggestion.matches(bytes) {
@@ -1680,6 +1694,9 @@ fn handle_stdin(
         // Any other key closes the popup.
         *popup_mode = PopupMode::Hidden;
     }
+    if leaves_menu && is_vertical_arrow(bytes) {
+        *popup_mode = PopupMode::Dismissed;
+    }
     // Default forward path. After an ordinary edit new suggestions follow at
     // once; the popup stays up until they replace it (see `STALE_POPUP`).
     if is_plain_edit(bytes) {
@@ -1717,6 +1734,11 @@ fn is_plain_edit(key: &[u8]) -> bool {
         [first, ..] => *first >= b' ',
         [] => false,
     }
+}
+
+/// The arrow keys with which a shell goes through its history.
+fn is_vertical_arrow(key: &[u8]) -> bool {
+    matches!(key, b"\x1b[A" | b"\x1b[B" | b"\x1bOA" | b"\x1bOB")
 }
 
 /// Is this stdin chunk a pure cursor-navigation key that doesn't
@@ -2252,6 +2274,7 @@ mod tests {
                 post_process: Default::default(),
                 timeout_ms: 5_000,
                 cache: Some(Default::default()),
+                query_term: None,
             }],
             ..Default::default()
         });
@@ -2844,7 +2867,7 @@ mod tests {
                 &mut popup_mode,
                 &ranked,
                 &ranked_typed,
-                &Bindings::default(),
+                &Config::default(),
                 Shell::Bash,
                 &tracker,
                 &mut Renderer::new(ui, 5, crate::render::popup::IconSet::Emoji),
@@ -2905,7 +2928,7 @@ mod tests {
             &mut popup_mode,
             &ranked,
             &ranked_typed,
-            &Bindings::default(),
+            &Config::default(),
             Shell::Bash,
             &tracker,
             &mut Renderer::new(UiMode::Popup, 5, crate::render::popup::IconSet::Emoji),
@@ -2974,7 +2997,7 @@ mod tests {
                     &mut popup_mode,
                     &ranked,
                     "git ",
-                    &Bindings::default(),
+                    &Config::default(),
                     Shell::Bash,
                     &tracker,
                     &mut renderer,
@@ -3071,7 +3094,7 @@ mod tests {
             &mut PopupMode::Hidden,
             &ranked,
             &ranked_typed,
-            &Bindings::default(),
+            &Config::default(),
             Shell::Bash,
             &tracker,
             &mut Renderer::new(UiMode::Ghost, 5, crate::render::popup::IconSet::Emoji),
@@ -3103,7 +3126,7 @@ mod tests {
             &mut PopupMode::Hidden,
             &[],
             "git s",
-            &Bindings::default(),
+            &Config::default(),
             Shell::Bash,
             &tracker,
             &mut Renderer::new(UiMode::Ghost, 5, crate::render::popup::IconSet::Emoji),
@@ -3276,7 +3299,7 @@ mod tests {
             &mut PopupMode::Hidden,
             &ranked,
             &typed,
-            &Bindings::default(),
+            &Config::default(),
             Shell::Fish,
             &tracker,
             &mut Renderer::new(UiMode::Ghost, 5, crate::render::popup::IconSet::Emoji),
@@ -3664,7 +3687,7 @@ mod tests {
     #[test]
     fn cursor_navigation_clears_visible_ghost_before_forwarding() {
         let pty = FakePty::default();
-        let bindings = crate::config::Bindings::default();
+        let cfg = Config::default();
         let tracker = TermTracker::new(24, 80);
         let mut renderer =
             Renderer::new(UiMode::Ghost, 5, crate::render::popup::IconSet::default());
@@ -3683,7 +3706,7 @@ mod tests {
             &mut popup_mode,
             &[],
             "",
-            &bindings,
+            &cfg,
             Shell::Bash,
             &tracker,
             &mut renderer,
@@ -3712,7 +3735,7 @@ mod tests {
         ranked: &[Suggestion],
     ) -> Vec<u8> {
         let pty = FakePty::default();
-        let bindings = crate::config::Bindings::default();
+        let cfg = Config::default();
         let tracker = TermTracker::new(24, 80);
         let ui = if has_popup {
             UiMode::Hybrid
@@ -3732,7 +3755,7 @@ mod tests {
             // An empty tracker reports an empty line; the suggestions were
             // computed for it.
             "",
-            &bindings,
+            &cfg,
             Shell::Bash,
             &tracker,
             &mut renderer,
@@ -3957,10 +3980,68 @@ mod tests {
         assert_eq!(accept(&sug("~"), "cd ").tail, "~");
     }
 
+    /// #296: at either end of the suggestions, as configured.
+    #[test]
+    fn boundary_action_decides_what_happens_at_the_ends() {
+        let ranked = [sug("checkout"), sug("cherry"), sug("cherry-pick")];
+        let press = |action, cursor, key: &[u8]| {
+            let mut cfg = Config {
+                suggestion_boundary_action: action,
+                ..Config::default()
+            };
+            // Remapped keys are treated like the arrows.
+            cfg.bindings.next_suggestion = crate::config::KeyBinding {
+                control: true,
+                ..crate::config::KeyBinding::new("n")
+            };
+            let pty = FakePty::default();
+            let mut popup_mode = PopupMode::Visible { cursor };
+            handle_stdin(
+                key,
+                true,
+                true,
+                &mut None,
+                &mut popup_mode,
+                &ranked,
+                "ch",
+                &cfg,
+                Shell::Bash,
+                &TermTracker::new(24, 80),
+                &mut Renderer::new(UiMode::Hybrid, 5, crate::render::popup::IconSet::Emoji),
+                &mut Vec::new(),
+                &pty,
+                &mut false,
+                &current_partial("ch"),
+            );
+            let forwarded = !pty.writes.borrow().is_empty();
+            (popup_mode, forwarded)
+        };
+        let at = |cursor| (PopupMode::Visible { cursor }, false);
+        let (next, up) = (b"\x0e".as_slice(), b"\x1b[A".as_slice());
+        for action in [
+            BoundaryAction::Wait,
+            BoundaryAction::Wrap,
+            BoundaryAction::Exit,
+        ] {
+            assert_eq!(press(action, 0, next), at(1));
+            assert_eq!(press(action, 2, up), at(1));
+        }
+        assert_eq!(press(BoundaryAction::Wait, 2, next), at(2));
+        assert_eq!(press(BoundaryAction::Wait, 0, up), at(0));
+        assert_eq!(press(BoundaryAction::Wrap, 2, next), at(0));
+        assert_eq!(press(BoundaryAction::Wrap, 0, up), at(2));
+        for (cursor, key) in [(2, next), (0, up)] {
+            assert_eq!(
+                press(BoundaryAction::Exit, cursor, key),
+                (PopupMode::Dismissed, true)
+            );
+        }
+    }
+
     #[test]
     fn right_arrow_without_pending_ghost_is_navigation() {
         let pty = FakePty::default();
-        let bindings = crate::config::Bindings::default();
+        let cfg = Config::default();
         let tracker = TermTracker::new(24, 80);
         let mut renderer =
             Renderer::new(UiMode::Ghost, 5, crate::render::popup::IconSet::default());
@@ -3977,7 +4058,7 @@ mod tests {
             &mut popup_mode,
             &[],
             "",
-            &bindings,
+            &cfg,
             Shell::Bash,
             &tracker,
             &mut renderer,

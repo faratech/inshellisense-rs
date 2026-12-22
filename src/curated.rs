@@ -19,8 +19,8 @@
 //!     an opaque JS closure the extractor can't evaluate.
 
 use crate::spec::model::{
-    Arg, FilterStrategy, Generator, Opt, PostProcess, PostProcessKind, ScriptInput, Subcommand,
-    Suggestion, SuggestionType, Template,
+    Arg, CacheSpec, CacheStrategy, FilterStrategy, Generator, Opt, PostProcess, PostProcessKind,
+    ScriptInput, Subcommand, Suggestion, SuggestionType, Template,
 };
 
 pub fn all() -> Vec<Subcommand> {
@@ -130,11 +130,21 @@ fn restore_callbacks(command: &mut Subcommand) {
             if let Generator::Script {
                 input: ScriptInput::Argv { argv },
                 post_process,
+                query_term,
                 ..
             } = generator
                 && let Some(inner) =
                     callback(argv, post_process, &command.names, arg.name.as_deref())
             {
+                if matches!(
+                    inner,
+                    PostProcessKind::CommandJson {
+                        command: crate::spec::model::JsonCommand::CargoFeatures
+                    }
+                ) {
+                    // `--features a,b`
+                    *query_term = Some(",".into());
+                }
                 *post_process = PostProcess::Pattern { inner };
             }
         }
@@ -550,6 +560,7 @@ fn patch_systemctl(spec: &mut Subcommand) {
                     },
                     timeout_ms: 5000,
                     cache: None,
+                    query_term: None,
                 });
             }
         }
@@ -636,6 +647,7 @@ fn patch_make(spec: &mut Subcommand) {
                 },
                 timeout_ms: 5000,
                 cache: None,
+                query_term: None,
             });
         }
     }
@@ -677,8 +689,51 @@ fn patch_cd(spec: &mut Subcommand) {
     }
 }
 
-/// git: `-` and `--` come after the branches.
+/// git: `-` and `--` come after the branches, and the user's own commands are
+/// offered next to git's: aliases, and `git-<name>` programs (#309).
 fn patch_git(spec: &mut Subcommand) {
+    if spec.args.is_empty() {
+        let generator = |argv: &[&str], inner, by_dir| Generator::Script {
+            input: ScriptInput::Argv {
+                argv: argv.iter().map(|arg| arg.to_string()).collect(),
+            },
+            split_on: Some("\n".into()),
+            post_process: PostProcess::Pattern { inner },
+            timeout_ms: 5000,
+            cache: Some(CacheSpec {
+                strategy: CacheStrategy::StaleWhileRevalidate,
+                ttl_secs: 60,
+                by_dir,
+                ..Default::default()
+            }),
+            query_term: None,
+        };
+        spec.args.push(Arg {
+            name: Some("alias".into()),
+            description: Some("Custom user defined git alias".into()),
+            is_optional: true,
+            generators: vec![
+                // A repository can have aliases of its own.
+                generator(
+                    &[
+                        "git",
+                        "--no-optional-locks",
+                        "config",
+                        "--get-regexp",
+                        "^alias\\.",
+                    ],
+                    PostProcessKind::GitAliases {},
+                    true,
+                ),
+                generator(
+                    &["git", "--list-cmds=others,nohelpers"],
+                    PostProcessKind::GitExternalCommands {},
+                    false,
+                ),
+            ],
+            ..Default::default()
+        });
+    }
     for checkout in spec
         .subcommands
         .iter_mut()
@@ -793,6 +848,7 @@ fn kill() -> Subcommand {
         },
         timeout_ms: 5000,
         cache: None,
+        query_term: None,
     };
     Subcommand {
         names: vec!["kill".to_string()],
@@ -959,6 +1015,20 @@ mod tests {
             matches!(inner, PostProcessKind::TailscaleHosts { ref append } if append == ":"),
             "file-or-host should append ':', got {inner:?}"
         );
+    }
+
+    /// #295: cargo takes several features in one word.
+    #[test]
+    fn cargo_features_are_a_list() {
+        let registry = crate::spec::Registry::new_with_options(false);
+        let cargo = registry.get("cargo").unwrap();
+        let build = cargo.subcommands.iter().find(|s| s.name() == "build");
+        let features = build.unwrap().options.iter();
+        let mut features = features.filter(|o| o.names.iter().any(|n| n == "--features"));
+        assert!(matches!(
+            &features.next().unwrap().args[0].generators[0],
+            Generator::Script { query_term: Some(term), .. } if term == ","
+        ));
     }
 
     /// Every script generator of `spec`, with the path of names to it.

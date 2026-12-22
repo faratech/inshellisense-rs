@@ -25,6 +25,7 @@
 //! use_aliases     = false
 //! use_nerd_font   = false
 //! max_suggestions = 5
+//! suggestion_boundary_action = "wait"  # or "wrap", "exit"
 //! ui              = "ghost"  # or "popup"
 //! ```
 
@@ -46,6 +47,8 @@ pub struct Config {
     pub use_nerd_font: bool,
     #[serde(alias = "maxSuggestions")]
     pub max_suggestions: u8,
+    #[serde(alias = "suggestionBoundaryAction")]
+    pub suggestion_boundary_action: BoundaryAction,
     pub ui: UiMode,
     #[serde(alias = "descriptionWidth")]
     pub description_width: usize,
@@ -67,6 +70,7 @@ impl Default for Config {
             use_aliases: false,
             use_nerd_font: false,
             max_suggestions: 5,
+            suggestion_boundary_action: BoundaryAction::default(),
             ui: UiMode::Hybrid,
             description_width: crate::render::popup::DESCRIPTION_WIDTH,
             description_height: crate::render::popup::DESCRIPTION_HEIGHT,
@@ -123,6 +127,8 @@ struct PartialConfig {
     use_nerd_font: Option<bool>,
     #[serde(alias = "maxSuggestions")]
     max_suggestions: Option<u8>,
+    #[serde(alias = "suggestionBoundaryAction")]
+    suggestion_boundary_action: Option<BoundaryAction>,
     ui: Option<UiMode>,
     #[serde(alias = "descriptionWidth")]
     description_width: Option<usize>,
@@ -196,7 +202,10 @@ impl Bindings {
 impl PartialConfig {
     /// Fully-qualified names of every key the schema does not define.
     fn unknown_keys(&self) -> Vec<String> {
+        // Upstream's, for what we have no use for (#298).
+        const UPSTREAM_ONLY: [&str; 2] = ["cacheGeneratedSpecs", "cache_generated_specs"];
         let mut out: Vec<String> = self.unknown.keys().cloned().collect();
+        out.retain(|key| !UPSTREAM_ONLY.contains(&key.as_str()));
         out.extend(self.specs.unknown.keys().map(|k| format!("specs.{k}")));
         out.extend(
             self.bindings
@@ -418,6 +427,20 @@ impl UiMode {
     }
 }
 
+/// What the keys that move through the suggestions do at either end of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoundaryAction {
+    /// Nothing.
+    #[default]
+    Wait,
+    /// Go on at the other end.
+    Wrap,
+    /// Close the menu and hand the key to the shell, which goes through its
+    /// history.
+    Exit,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum BoxBorderStyle {
@@ -621,6 +644,9 @@ fn merge_partial(mut base: Config, override_: PartialConfig) -> Config {
     if let Some(v) = override_.max_suggestions {
         base.max_suggestions = v;
     }
+    if let Some(v) = override_.suggestion_boundary_action {
+        base.suggestion_boundary_action = v;
+    }
     if let Some(v) = override_.ui {
         base.ui = v;
     }
@@ -760,6 +786,18 @@ path = ["/x"]
         let (cfg, problems) = read(&[ctrl, "[bindings.accept_suggestion]\nkey = \"n\"\n"]);
         assert!(problems.is_empty(), "{problems:?}");
         assert!(cfg.bindings.accept_suggestion.matches(b"\x0e"));
+    }
+
+    /// #296, #298: upstream's keys, in its spelling.
+    #[test]
+    fn upstream_keys_are_accepted() {
+        let (cfg, problems) =
+            read(&["suggestionBoundaryAction = \"wrap\"\ncacheGeneratedSpecs = false\n"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(cfg.suggestion_boundary_action, BoundaryAction::Wrap);
+        let (cfg, problems) = read(&["suggestion_boundary_action = \"stop\"\n"]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(cfg.suggestion_boundary_action, BoundaryAction::Wait);
     }
 
     /// #206: where a relative spec directory is does not depend on the

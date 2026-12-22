@@ -128,6 +128,10 @@ pub enum Generator {
         timeout_ms: u32,
         #[serde(default)]
         cache: Option<CacheSpec>,
+        /// What separates the items of a list in one word, as in
+        /// `--features a,b`: only the last item is completed.
+        #[serde(default, alias = "getQueryTerm")]
+        query_term: Option<String>,
     },
     /// Opaque JS generator (no-op without a JS runtime).
     Custom {
@@ -241,6 +245,10 @@ pub enum PostProcessKind {
         #[serde(default)]
         keep_remote: bool,
     },
+    /// `git config --get-regexp ^alias.`: `alias.<name> <command>` per line.
+    GitAliases {},
+    /// `git --list-cmds=others`: `lfs` for a `git-lfs` program.
+    GitExternalCommands {},
     /// `rustup toolchain list`: each line is `<name> (active, default)` /
     /// `<name> (installed)`; the trailing status annotation is not a toolchain
     /// name. Strip it and also emit the deduplicated short names
@@ -457,7 +465,7 @@ where
     // too, but instantiates the target type once per deserializer and grew
     // the binary by 125 KB for an 8% faster parse.
     #[derive(Deserialize)]
-    #[serde(untagged)]
+    #[serde(untagged, expecting = "expected a name or a list of names")]
     enum V {
         Many(Vec<String>),
         One(String),

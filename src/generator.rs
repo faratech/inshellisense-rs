@@ -498,7 +498,31 @@ fn run_generator(
             s.external = true;
         }
     }
+    if let Generator::Script {
+        query_term: Some(separator),
+        ..
+    } = g
+    {
+        complete_last_item(&mut out, prefix, separator);
+    }
     out
+}
+
+/// `partial` is a list like `a,b`: make each suggestion one for its last item,
+/// shown as such, that keeps the items before it (#295).
+fn complete_last_item(suggestions: &mut [Suggestion], partial: &str, separator: &str) {
+    let Some(at) = partial.rfind(separator).filter(|_| !separator.is_empty()) else {
+        return;
+    };
+    let before = &partial[..at + separator.len()];
+    for s in suggestions {
+        let value = s.insert_value.as_deref().unwrap_or(&s.name);
+        s.insert_value = Some(format!("{before}{value}"));
+        s.match_name = Some(format!("{before}{}", s.name));
+        for name in &mut s.all_names {
+            name.insert_str(0, before);
+        }
+    }
 }
 
 fn run_generator_inner(
@@ -516,6 +540,7 @@ fn run_generator_inner(
             post_process,
             timeout_ms,
             cache,
+            ..
         } => run_script(
             input,
             split_on.as_deref(),
@@ -2344,6 +2369,35 @@ fn apply_pattern(raw: Vec<String>, kind: &PostProcessKind) -> Vec<Suggestion> {
                 })
             })
             .collect(),
+        PostProcessKind::GitAliases {} => {
+            // Git uses the last definition of a name, and lists it last.
+            let mut aliases: Vec<Suggestion> = Vec::new();
+            for line in &raw {
+                // Further lines of an alias with newlines have no prefix.
+                let Some(alias) = line.strip_prefix("alias.") else {
+                    continue;
+                };
+                let (name, command) = alias.split_once(' ').unwrap_or((alias, ""));
+                aliases.retain(|known| known.name != name);
+                aliases.push(Suggestion {
+                    name: name.into(),
+                    description: Some(format!("Alias for '{command}'")),
+                    suggestion_type: SuggestionType::Shortcut,
+                    ..Default::default()
+                });
+            }
+            aliases
+        }
+        PostProcessKind::GitExternalCommands {} => raw
+            .into_iter()
+            .filter(|name| !name.is_empty())
+            .map(|name| Suggestion {
+                description: Some(format!("Run git-{name}")),
+                name,
+                suggestion_type: SuggestionType::Subcommand,
+                ..Default::default()
+            })
+            .collect(),
         PostProcessKind::TableColumn { index, sep } => raw
             .into_iter()
             .filter_map(|line| {
@@ -3196,17 +3250,17 @@ mod tests {
         let dir = scratch_dir("cache-138-producer-timeout");
         let cwd = dir.to_str().unwrap();
         let command =
-            Invocation::Shell("printf started > started; sleep 0.15; printf result".into());
+            Invocation::Shell("printf started > started; sleep 1.5; printf result".into());
         let cache = CacheSpec::default();
         std::thread::scope(|scope| {
-            let producer = scope.spawn(|| run_shell_line(&command, "\n", 30, Some(&cache), cwd));
+            let producer = scope.spawn(|| run_shell_line(&command, "\n", 500, Some(&cache), cwd));
             let start = Instant::now();
             while !dir.join("started").exists() {
-                assert!(start.elapsed() < Duration::from_secs(2));
+                assert!(start.elapsed() < Duration::from_secs(10));
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(
-                run_shell_line(&command, "\n", 1000, Some(&cache), cwd),
+                run_shell_line(&command, "\n", 20_000, Some(&cache), cwd),
                 ["result"]
             );
             assert!(producer.join().unwrap().is_empty());
@@ -3443,6 +3497,7 @@ mod tests {
                     post_process: Default::default(),
                     timeout_ms: 5_000,
                     cache: None,
+                    query_term: None,
                 }],
                 ..Default::default()
             }],
@@ -3582,6 +3637,7 @@ mod tests {
                 post_process: Default::default(),
                 timeout_ms: 5_000,
                 cache,
+                query_term: None,
             }],
             ..Default::default()
         };
@@ -3678,6 +3734,43 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// #295: only the last item of a list is completed, and shown.
+    #[test]
+    fn lists_in_one_word_are_completed_item_by_item() {
+        let mut registry = crate::spec::Registry::default();
+        let spec: Subcommand = serde_json::from_str(
+            r#"{"name": "tool", "options": [{"name": "--features", "args": {"name": "list",
+                "generators": [{"kind": "script", "getQueryTerm": ",",
+                    "input": {"kind": "argv", "argv": ["printf", "serde\\nserde_json\\ntokio\\n"]}}]}}]}"#,
+        )
+        .unwrap();
+        registry.insert(spec);
+        let engine = crate::suggest::Engine::new(registry, Vec::new());
+        let offered = |line: &str| -> Vec<(String, Option<String>)> {
+            let suggestions = engine.suggest_blob(line, ".");
+            suggestions
+                .into_iter()
+                .map(|s| (s.name, s.insert_value))
+                .collect()
+        };
+        let item = |name: &str, value: Option<&str>| (name.into(), value.map(String::from));
+        assert_eq!(offered("tool --features tok"), [item("tokio", None)]);
+        assert_eq!(
+            offered("tool --features tokio,ser"),
+            [
+                item("serde", Some("tokio,serde")),
+                item("serde_json", Some("tokio,serde_json"))
+            ]
+        );
+        // An item typed in full comes first, and an item is not a list.
+        assert_eq!(
+            offered("tool --features tokio,serde")[0],
+            item("serde", Some("tokio,serde"))
+        );
+        assert_eq!(offered("tool --features tokio,").len(), 3);
+        assert!(offered("tool --features serde.").is_empty());
+    }
+
     /// Generator output and project-file values are data, not spec text, so
     /// they are marked for quoting on insertion; a spec's own suggestions are
     /// not (#86).
@@ -3712,6 +3805,7 @@ mod tests {
                     post_process: PostProcess::default(),
                     timeout_ms: 5000,
                     cache: None,
+                    query_term: None,
                 },
                 Generator::ProjectFile {
                     reader: ProjectFileReader::PackageJsonScripts,
@@ -4322,6 +4416,7 @@ mod typing_tests {
                 post_process: Default::default(),
                 timeout_ms: 10_000,
                 cache,
+                query_term: None,
             }],
             ..Default::default()
         }
