@@ -886,3 +886,84 @@ fn init_install_rc_without_a_shell_uses_the_current_shell() {
     assert!(!home.join(".bashrc").exists());
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// #174, #176: what one command name prints does not depend on how the list
+/// was asked for, and every name is there once.
+#[test]
+fn both_list_commands_agree_and_list_each_name_once() {
+    let home = temp_dir("list-specs");
+    let list = |args: &[&str]| {
+        let output = run_with_home(&home, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let all = list(&["list-specs", "--plain", "--shell", "pwsh"]);
+    assert_eq!(all, list(&["specs", "list", "--plain", "-s", "pwsh"]));
+    let mut names: Vec<_> = all.lines().filter(|l| !l.is_empty()).collect();
+    let count = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert!(
+        count > 500 && names.len() == count,
+        "{count} names, {} different",
+        names.len()
+    );
+    std::fs::remove_dir_all(home).ok();
+}
+
+#[test]
+fn mistakes_on_the_command_line_are_reported() {
+    let home = temp_dir("cli-mistakes");
+    let run = |args: &[&str]| {
+        let output = run_with_home(&home, args);
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.success(), String::from_utf8(text).unwrap())
+    };
+    // #177: no line is a mistake, an empty one a question.
+    let (ok, text) = run(&["complete"]);
+    assert!(!ok && text.contains("missing <LINE>"), "{text}");
+    assert!(run(&["complete", ""]).0);
+    // #178
+    let (ok, text) = run(&["init", "zsh", "--shell", "fish"]);
+    assert!(!ok && text.contains("different shells"), "{text}");
+    assert!(run(&["init", "zsh", "--shell", "zsh"]).0);
+    // #179
+    for help in ["-h", "--help"] {
+        let (ok, text) = run(&["specs", "help", help]);
+        assert!(ok && text.contains("Usage:"), "{text}");
+    }
+    std::fs::remove_dir_all(home).ok();
+}
+
+/// #208: one cause, one message, and no check that passes for lack of a home.
+#[test]
+fn doctor_without_a_home_says_so_once() {
+    let home = temp_dir("doctor-homeless");
+    let output = isolated_cmd(&home)
+        .arg("doctor")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .output()
+        .unwrap();
+    let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert!(!output.status.success(), "{text}");
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    assert!(text.contains(&format!("{var} is not set")), "{text}");
+    assert_eq!(text.matches("not set").count(), 1, "{text}");
+    assert!(!text.contains("shell plugin"), "{text}");
+    std::fs::remove_dir_all(home).ok();
+}
+
+/// #287: nu fails to start when the file its profile names is gone.
+#[test]
+fn uninstall_names_the_lines_it_cannot_remove() {
+    let home = temp_dir("uninstall-manual");
+    run_with_home(&home, &["reinit"]);
+    for _ in 0..2 {
+        let output = run_with_home(&home, &["uninstall"]);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("$nu.config-path: "), "{text}");
+        assert!(text.contains("$PROFILE: "), "{text}");
+    }
+    std::fs::remove_dir_all(home).ok();
+}

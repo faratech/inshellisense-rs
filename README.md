@@ -67,7 +67,7 @@ The positioning: inshellisense's feature set without the Node runtime.
 
 ### From source
 
-The repository pins Rust 1.100.0 through `rust-toolchain.toml`.
+The repository pins Rust 1.100.1 through `rust-toolchain.toml`.
 
 ```sh
 cargo install --path .
@@ -83,13 +83,13 @@ Or use the legacy bash auto-start wrapper:
 ```sh
 cargo build --release
 install -m 755 target/release/is ~/.local/bin/is
-is install              # appends an exec wrapper to ~/.bashrc
+is install              # appends the auto-start block to ~/.bashrc
 ```
 
 ### Try without installing
 
 ```sh
-exec is start           # drop into a wrapped bash in the current terminal
+is start                # a wrapped shell in the current terminal; `exit` leaves it
 ```
 
 ## Usage
@@ -109,8 +109,10 @@ is uninstall                # remove cached resources (keeps user config)
 is install                  # legacy: auto-start wrapper in ~/.bashrc
 ```
 
-`is start` exits with the wrapped shell's exit status, so it composes in
-scripts: `is start --shell bash <<< 'exit 42'` exits 42.
+`is start` exits with the wrapped shell's exit status: leave the session with
+`exit 42`, and `is start` returns 42. It needs a terminal on stdin. If no
+session came about, it returns 213; the shells set up by `is init` then carry on
+without suggestions, and otherwise exit along with the session.
 
 Arguments a subcommand does not implement are rejected rather than ignored —
 notably, `is uninstall --dry-run` fails instead of quietly uninstalling.

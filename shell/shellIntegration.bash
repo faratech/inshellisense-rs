@@ -49,6 +49,10 @@ fi
 __is_escape_value() {
 	# Process text byte by byte, not by codepoint. The result is left in
 	# __is_escaped instead of printed, so callers need no subshell.
+	if [[ "$1" != *[\\\;$'\n\e\a']* ]]; then
+		__is_escaped=$1
+		return
+	fi
 	builtin local LC_ALL=C str="${1}" i byte token out=''
 
 	for (( i=0; i < "${#str}"; ++i )); do

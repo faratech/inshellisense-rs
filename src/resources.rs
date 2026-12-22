@@ -85,21 +85,15 @@ fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
 /// stale tree forever, because `unpack()` returned early before checking that
 /// the files it promises actually exist.
 pub fn fingerprint() -> String {
+    fingerprint_of(&expected_contents())
+}
+
+fn fingerprint_of(files: &[(std::path::PathBuf, String)]) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325;
     hash = fnv1a(env!("CARGO_PKG_VERSION").as_bytes(), hash);
-    for (name, contents) in SHELL_SCRIPTS {
-        hash = fnv1a(name.as_bytes(), hash);
-        hash = fnv1a(contents.as_bytes(), hash);
-    }
-    // Init files embed the absolute resource root, so they must contribute.
-    for &shell in ALL_SHELLS {
-        hash = fnv1a(init_file_contents(shell).as_bytes(), hash);
-    }
-    let shell_dir = paths::shell_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    for (name, contents) in zsh_dotdir_contents(&shell_dir) {
-        hash = fnv1a(name.as_bytes(), hash);
+    // The init files embed the absolute resource root, so it contributes too.
+    for (path, contents) in files {
+        hash = fnv1a(path.as_os_str().as_encoded_bytes(), hash);
         hash = fnv1a(contents.as_bytes(), hash);
     }
     format!("{} {:016x}", env!("CARGO_PKG_VERSION"), hash)
@@ -155,7 +149,11 @@ pub fn missing_files() -> Vec<std::path::PathBuf> {
 /// every wrapped session sourced a broken script while `is doctor` called
 /// the tree healthy.
 pub fn mismatched_files() -> Vec<std::path::PathBuf> {
-    expected_contents()
+    mismatched(expected_contents())
+}
+
+fn mismatched(files: Vec<(std::path::PathBuf, String)>) -> Vec<std::path::PathBuf> {
+    files
         .into_iter()
         .filter(|(path, contents)| {
             crate::generator::read_bounded_file(path, contents.len() as u64)
@@ -181,7 +179,8 @@ pub fn tree_is_current() -> bool {
     // mismatched_files also detects missing files, so no separate stat pass
     // over the whole tree is needed. Special/oversized files are rejected
     // before reading or allocating their contents (#125).
-    existing.trim() == fingerprint() && mismatched_files().is_empty()
+    let files = expected_contents();
+    existing.trim() == fingerprint_of(&files) && mismatched(files).is_empty()
 }
 
 /// Write `contents` to `path` atomically: the final name only ever appears
@@ -273,7 +272,7 @@ pub(crate) fn quote_fish(path: &str) -> String {
 }
 
 /// PowerShell doubles an embedded single quote.
-fn quote_pwsh(path: &str) -> String {
+pub(crate) fn quote_pwsh(path: &str) -> String {
     path.replace('\'', "''")
 }
 
@@ -285,8 +284,35 @@ fn quote_python(path: &str) -> String {
 
 /// Nushell single-quoted strings have no escape syntax, so use a
 /// double-quoted string, which does.
-fn quote_nu(path: &str) -> String {
+pub(crate) fn quote_nu(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// What `is start` exits with when no session came about. Everything else is
+/// the exit status of the session, for the init files to pass on.
+pub const LAUNCH_FAILED: i32 = 213;
+
+const FAILED_NOTE: &str = "inshellisense-rs: 'is start' failed; continuing without suggestions";
+
+/// The bash code that wraps this shell, without its closing `fi`. `head` is
+/// the start of the condition: `if` or `elif`, and what must hold as well.
+pub(crate) fn bash_start(head: &str) -> String {
+    format!(
+        r#"{head} [[ $- == *i* ]] && [ -z "${{VSCODE_RESOLVING_ENVIRONMENT:-}}" ] \
+     && [ -z "${{BASH_EXECUTION_STRING:-}}" ] \
+     && command is start --probe >/dev/null 2>&1; then
+    __is_status=0
+    if shopt -q login_shell; then
+        command is start --shell bash --login || __is_status=$?
+    else
+        command is start --shell bash || __is_status=$?
+    fi
+    # {LAUNCH_FAILED}: there was no session, so this shell is still needed.
+    [ "$__is_status" -eq {LAUNCH_FAILED} ] || exit "$__is_status"
+    unset __is_status
+    echo "{FAILED_NOTE}" >&2
+"#
+    )
 }
 
 /// The contents of `~/.inshellisense/init/<shell>/init.<ext>`.
@@ -296,21 +322,21 @@ fn quote_nu(path: &str) -> String {
 ///  1. **Inside** a wrapped session (`ISTERM`/`INSH_RS` set): source the OSC
 ///     6973 integration so the wrapper can see prompt markers.
 ///  2. **Outside** one, in an interactive shell: run `is start`, which wraps
-///     this shell with ghost text. The wrapper runs as a child and the shell
-///     falls through to its own prompt once it ends, so a startup failure of
-///     `is` (unwritable HOME, missing binary, exhausted PTYs) costs the
-///     session its suggestions — never the shell itself.
+///     this shell with ghost text, and exit with the session's status when it
+///     ends, so that one `exit` closes the terminal (#281).
 ///
-/// Step 2 used to be `exec is start` (`is start` + `exit` on PowerShell,
-/// `os.execvp` on xonsh), which *replaced* the shell: any such failure exited
-/// 1 and closed the terminal, and every newly opened window repeated the
-/// cycle, leaving no local shell to fix the problem with. Ending a wrapped
-/// session now drops the user into a plain prompt of the same shell instead
-/// of closing it — the price of keeping a way back in.
+/// A shell that exits because of us must never do so without there having been
+/// a session: every new terminal would close at once, with no shell left to
+/// repair it from. Hence two safeguards. `is start --probe` fails for a missing
+/// or broken binary, for Microsoft's `is`, and for versions of ours without the
+/// second one: `is start` returns `LAUNCH_FAILED` when no session came about,
+/// and the shell then carries on without suggestions.
 ///
-/// Step 2 was originally missing entirely: the init file only installed the
-/// marker hooks, so an ordinary shell emitted OSC 6973 sequences that no
-/// process was listening for, and no suggestions ever appeared.
+/// Shells that run a single command are left alone (#279), and a login shell
+/// is wrapped as one (#285).
+///
+/// How to exit differs: fish ignores `exit` in `config.fish`, PowerShell in a
+/// profile, and xonsh reports it as an error.
 ///
 /// The resource root is derived from `$HOME`, which may legitimately contain
 /// a single quote (`/home/o'brien`). Interpolating it raw would truncate the
@@ -321,65 +347,126 @@ fn init_file_contents(shell: Shell) -> String {
         .unwrap_or_else(|| "$HOME/.inshellisense/shell".to_string());
     match shell {
         Shell::Bash => format!(
-            "# inshellisense-rs bash init — sourced from ~/.bashrc\n\
-             if [ -n \"${{ISTERM:-}}${{INSH_RS:-}}\" ]; then\n\
-             \x20   [ -f '{sd}/shellIntegration.bash' ] && source '{sd}/shellIntegration.bash'\n\
-             elif [[ $- == *i* ]] && [ -z \"${{VSCODE_RESOLVING_ENVIRONMENT:-}}\" ] \\\n\
-             \x20    && [ -z \"${{BASH_EXECUTION_STRING:-}}\" ] \\\n\
-             \x20    && command -v is >/dev/null 2>&1; then\n\
-             \x20   is start --shell bash || echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
-             fi\n",
-            sd = quote_posix(&shell_dir)
+            r#"# inshellisense-rs bash init — sourced from ~/.bashrc
+if [ -n "${{ISTERM:-}}${{INSH_RS:-}}" ]; then
+    [ -f '{sd}/shellIntegration.bash' ] && source '{sd}/shellIntegration.bash'
+{start}fi
+"#,
+            sd = quote_posix(&shell_dir),
+            start = bash_start("elif"),
         ),
         Shell::Zsh => format!(
-            "# inshellisense-rs zsh init — sourced from ~/.zshrc\n\
-             if [[ -n \"${{ISTERM:-}}${{INSH_RS:-}}\" ]]; then\n\
-             \x20   [[ -f '{sd}/shellIntegration-rc.zsh' ]] && source '{sd}/shellIntegration-rc.zsh'\n\
-             elif [[ -o interactive ]] && [[ -z \"${{VSCODE_RESOLVING_ENVIRONMENT:-}}\" ]] \\\n\
-             \x20    && [[ ${{+ZSH_EXECUTION_STRING}} -eq 0 ]] \\\n\
-             \x20    && (( $+commands[is] )); then\n\
-             \x20   is start --shell zsh || echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
-             fi\n",
+            r#"# inshellisense-rs zsh init — sourced from ~/.zshrc
+if [[ -n "${{ISTERM:-}}${{INSH_RS:-}}" ]]; then
+    [[ -f '{sd}/shellIntegration-rc.zsh' ]] && source '{sd}/shellIntegration-rc.zsh'
+elif [[ -o interactive ]] && [[ -z "${{VSCODE_RESOLVING_ENVIRONMENT:-}}" ]] \
+     && [[ ${{+ZSH_EXECUTION_STRING}} -eq 0 ]] \
+     && command is start --probe >/dev/null 2>&1; then
+    __is_status=0
+    if [[ -o login ]]; then
+        command is start --shell zsh --login || __is_status=$?
+    else
+        command is start --shell zsh || __is_status=$?
+    fi
+    # {LAUNCH_FAILED}: there was no session, so this shell is still needed.
+    [[ $__is_status -eq {LAUNCH_FAILED} ]] || exit $__is_status
+    unset __is_status
+    echo "{FAILED_NOTE}" >&2
+fi
+"#,
             sd = quote_posix(&shell_dir)
         ),
         Shell::Fish => format!(
-            "# inshellisense-rs fish init — sourced from ~/.config/fish/config.fish\n\
-             if set -q ISTERM; or set -q INSH_RS\n\
-             \x20   test -f '{sd}/shellIntegration.fish'; and source '{sd}/shellIntegration.fish'\n\
-             else if status is-interactive; and not set -q VSCODE_RESOLVING_ENVIRONMENT; and command -q is\n\
-             \x20   is start --shell fish; or echo \"inshellisense-rs: 'is start' failed; continuing without suggestions\" >&2\n\
-             end\n",
+            r#"# inshellisense-rs fish init — sourced from ~/.config/fish/config.fish
+if set -q ISTERM; or set -q INSH_RS
+    test -f '{sd}/shellIntegration.fish'; and source '{sd}/shellIntegration.fish'
+else if status is-interactive; and not set -q VSCODE_RESOLVING_ENVIRONMENT; \
+        and not string match -qr -- '^\S*fish(\s+-\S+)*\s+(-[a-zA-Z]*c|--command)(\s|=|$)' (ps -o args= -p $fish_pid 2>/dev/null); \
+        and command is start --probe >/dev/null 2>&1
+    # fish has no variable for the command it was given with -c.
+    if status is-login
+        command is start --shell fish --login
+    else
+        command is start --shell fish
+    end
+    set -l __is_status $status
+    # {LAUNCH_FAILED}: there was no session, so this shell is still needed.
+    # `exit` does not end fish from here.
+    test $__is_status -eq {LAUNCH_FAILED}; or exec sh -c "exit $__is_status"
+    echo "{FAILED_NOTE}" >&2
+end
+"#,
             sd = quote_fish(&shell_dir)
         ),
         // PowerShell continues a line with a backtick, never a backslash.
+        // Its parameters may be shortened, and what follows -Command or -File
+        // belongs to the command.
         Shell::Pwsh | Shell::Powershell => format!(
-            "# inshellisense-rs powershell init — sourced from $PROFILE\n\
-             if ( $env:ISTERM -or $env:INSH_RS ) {{\n\
-             \x20   if ( Test-Path '{sd}/shellIntegration.ps1' -PathType Leaf ) {{ . '{sd}/shellIntegration.ps1' }}\n\
-             }} elseif ( [Environment]::UserInteractive -and -not $env:VSCODE_RESOLVING_ENVIRONMENT -and (Get-Command is -ErrorAction SilentlyContinue) ) {{\n\
-             \x20   # One file serves both editions; name ours so `$SHELL` cannot pick another.\n\
-             \x20   is start --shell $(if ( $PSVersionTable.PSEdition -eq 'Core' ) {{ 'pwsh' }} else {{ 'powershell' }})\n\
-             \x20   if ( $LASTEXITCODE -ne 0 ) {{ Write-Warning \"inshellisense-rs: 'is start' failed; continuing without suggestions\" }}\n\
-             }}\n",
+            r#"# inshellisense-rs powershell init — sourced from $PROFILE
+if ( $env:ISTERM -or $env:INSH_RS ) {{
+    if ( Test-Path -LiteralPath '{sd}/shellIntegration.ps1' -PathType Leaf ) {{ . '{sd}/shellIntegration.ps1' }}
+}} elseif ( [Environment]::UserInteractive -and -not $env:VSCODE_RESOLVING_ENVIRONMENT -and (Get-Command is -CommandType Application -ErrorAction SilentlyContinue) ) {{
+    & {{
+        # One file serves both editions; name ours so `$SHELL` cannot pick another.
+        $start = @('start', '--shell', $(if ( $PSVersionTable.PSEdition -eq 'Core' ) {{ 'pwsh' }} else {{ 'powershell' }}))
+        foreach ( $argument in ([Environment]::GetCommandLineArgs() | Select-Object -Skip 1) ) {{
+            if ( $argument -match '^(--?|/)(noe|noex|noexi|noexit)$' ) {{ break }}
+            if ( $argument -match '^(--?|/)(c|co|com|comm|comma|comman|command|f|fi|fil|file|e|ec|en|enc|enco|encod|encode|encoded\w*|noni\w*)$' ) {{ return }}
+            if ( $argument -match '\.ps1$' ) {{ return }}
+            if ( $argument -match '^(--?|/)(l|lo|log|logi|login)$' ) {{ $start += '--login' }}
+        }}
+        $is = (Get-Command is -CommandType Application | Select-Object -First 1).Path
+        & $is start --probe *> $null
+        if ( $LASTEXITCODE -ne 0 ) {{ return }}
+        & $is @start
+        # {LAUNCH_FAILED}: there was no session, so this shell is still needed.
+        # `exit` does not end PowerShell from here.
+        if ( $LASTEXITCODE -ne {LAUNCH_FAILED} ) {{ [Environment]::Exit($LASTEXITCODE) }}
+        Write-Warning "{FAILED_NOTE}"
+    }}
+}}
+"#,
             sd = quote_pwsh(&shell_dir)
         ),
         Shell::Xonsh => format!(
-            "# inshellisense-rs xonsh init\n\
-             import os, shutil, subprocess, sys\n\
-             if os.environ.get('ISTERM') or os.environ.get('INSH_RS'):\n\
-             \x20   p'{sd}/shellIntegration.xsh'.exists() and source '{sd}/shellIntegration.xsh'\n\
-             elif not os.environ.get('VSCODE_RESOLVING_ENVIRONMENT') and shutil.which('is'):\n\
-             \x20   if subprocess.call(['is', 'start', '--shell', 'xonsh']) != 0:\n\
-             \x20       print(\"inshellisense-rs: 'is start' failed; continuing without suggestions\", file=sys.stderr)\n",
+            r#"# inshellisense-rs xonsh init
+import os, subprocess, sys
+if os.environ.get('ISTERM') or os.environ.get('INSH_RS'):
+    p'{sd}/shellIntegration.xsh'.exists() and source '{sd}/shellIntegration.xsh'
+elif ${{...}}.get('XONSH_INTERACTIVE') and not {{'-c', '-ic'}} & {{*sys.argv}} and not os.environ.get('VSCODE_RESOLVING_ENVIRONMENT'):
+    def __is_start():
+        try:
+            probe = subprocess.call(['is', 'start', '--probe'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            return
+        if probe != 0:
+            return
+        # $XONSH_LOGIN is true in every interactive shell.
+        login = ['--login'] if sys.argv[0].startswith('-') or {{'-l', '--login'}} & {{*sys.argv[1:]}} else []
+        status = subprocess.call(['is', 'start', '--shell', 'xonsh', *login])
+        # {LAUNCH_FAILED}: there was no session, so this shell is still needed.
+        # `exit` here is reported as an error in the startup file.
+        if status != {LAUNCH_FAILED}:
+            os._exit(status if status >= 0 else 128 - status)
+        print("{FAILED_NOTE}", file=sys.stderr)
+    __is_start()
+"#,
             sd = quote_python(&shell_dir)
         ),
         Shell::Nu => format!(
-            "# inshellisense-rs nu init\n\
-             if ('ISTERM' in $env) or ('INSH_RS' in $env) {{\n\
-             \x20   if (\"{sd}/shellIntegration.nu\" | path exists) {{ source \"{sd}/shellIntegration.nu\" }}\n\
-             }} else if ('VSCODE_RESOLVING_ENVIRONMENT' not-in $env) and ((which is | length) > 0) {{\n\
-             \x20   ^is start --shell nu\n\
-             }}\n",
+            r#"# inshellisense-rs nu init
+if ('ISTERM' in $env) or ('INSH_RS' in $env) {{
+    if ("{sd}/shellIntegration.nu" | path exists) {{ source "{sd}/shellIntegration.nu" }}
+}} else if $nu.is-interactive and ('VSCODE_RESOLVING_ENVIRONMENT' not-in $env) and ((which is | length) > 0) {{
+    if (do {{ ^is start --probe }} | complete | get exit_code) == 0 {{
+        let login = if $nu.is-login {{ ['--login'] }} else {{ [] }}
+        let status = try {{ ^is start --shell nu ...$login; 0 }} catch {{ $env.LAST_EXIT_CODE }}
+        # {LAUNCH_FAILED}: there was no session, so this shell is still needed.
+        if $status != {LAUNCH_FAILED} {{ exit $status }}
+        print --stderr "{FAILED_NOTE}"
+    }}
+}}
+"#,
             sd = quote_nu(&shell_dir)
         ),
         #[cfg(windows)]
@@ -501,34 +588,39 @@ mod init_file_tests {
         }
     }
 
-    /// `exec is start` replaced the user's shell, so any startup failure of
-    /// `is` — unwritable HOME, missing binary, PTY exhaustion — exited 1 and
-    /// closed every new terminal, with no local shell left to fix it. The
-    /// snippets must leave the sourcing shell alive instead.
+    /// The shell may only exit after a session. `exec is start` once replaced
+    /// it, so any startup failure of `is` closed every new terminal, with no
+    /// shell left to fix it from. `tests/session.rs` runs these files.
     #[test]
-    fn init_files_never_replace_the_shell() {
+    fn init_files_exit_only_after_a_session() {
         for &shell in ALL_SHELLS {
             let contents = init_file_contents(shell);
+            let name = shell.as_str();
+            assert!(!contents.contains("exec is start"), "{name}:\n{contents}");
             assert!(
-                !contents.contains("exec is start"),
-                "{} still exec-replaces the shell:\n{contents}",
-                shell.as_str()
+                contents.contains("--probe"),
+                "{name} trusts any `is`:\n{contents}"
             );
-            assert!(
-                !contents.contains("execvp") && !contents.contains("os.exec"),
-                "{} still replaces the shell via os.exec*:\n{contents}",
-                shell.as_str()
-            );
-            // PowerShell followed `is start` with a bare `exit`, which kills
-            // the session just as dead when the wrapper fails to spawn.
-            for line in contents.lines() {
-                let trimmed = line.trim();
+            let exits = contents
+                .lines()
+                .map(|line| line.trim().split('#').next().unwrap_or_default())
+                .filter(|line| {
+                    line.contains("exit $")
+                        || line.contains("exit \"$")
+                        || line.contains("exit(")
+                        || line.contains("Exit(")
+                });
+            let mut found = false;
+            for line in exits {
+                found = true;
+                // xonsh has the condition on the line before.
                 assert!(
-                    trimmed != "exit" && !trimmed.starts_with("exit "),
-                    "{} exits the shell after starting the wrapper: {trimmed:?}",
-                    shell.as_str()
+                    line.contains(&LAUNCH_FAILED.to_string())
+                        || contents.contains(&format!("if status != {LAUNCH_FAILED}:")),
+                    "{name} exits unconditionally: {line}"
                 );
             }
+            assert!(found, "{name} stays after a session:\n{contents}");
         }
     }
 
@@ -1145,6 +1237,41 @@ mod tests {
         );
     }
 
+    /// #284: a user's `set -u` applies to what we run at each prompt too.
+    #[cfg(unix)]
+    #[test]
+    fn prompt_hooks_work_with_unset_variables_forbidden() {
+        let (text, marked, _) = bash_session(
+            "rs-bash-nounset",
+            "set -u\nunset PROMPT_COMMAND\nsource '{script}'\n",
+            &["", "source '{script}'", "echo done"],
+        );
+        assert!(marked && !text.contains("unbound"), "{text:?}");
+        if let Some((text, marked)) = zsh_session(
+            "rs-zsh-nounset",
+            "setopt nounset\nsource '{script}'\nPROMPT='> '\n",
+            &["", "echo done"],
+        ) {
+            assert!(marked && !text.contains("parameter not set"), "{text:?}");
+        }
+    }
+
+    /// #292: the directory is reported without a fork, special characters or
+    /// not, and the byte-by-byte loop still escapes them.
+    #[cfg(unix)]
+    #[test]
+    fn directories_are_escaped_without_a_subshell() {
+        let lines = [r"cd ~ && mkdir 'a;b\c' && cd 'a;b\c'", ""];
+        let rc = "source '{script}'\nPS1='> '\nPROMPT='> '\n";
+        let (bash, marked, _) = bash_session("rs-bash-escape", rc, &lines);
+        assert!(marked && bash.contains(r"/a\x3bb\\c"), "{bash:?}");
+        if let Some((zsh, marked)) = zsh_session("rs-zsh-escape", rc, &lines) {
+            assert!(marked && zsh.contains(r"/a\x3bb\\c"), "{zsh:?}");
+        }
+        let script = vendored_script("shellIntegration-rc.zsh");
+        assert!(!script.contains("$(__is"), "{script}");
+    }
+
     #[test]
     fn generated_zsh_env_login_profile_do_not_double_source_user_files() {
         for file in [".zshenv", ".zlogin", ".zprofile"] {
@@ -1183,13 +1310,15 @@ mod tests {
             (Shell::Zsh, "is start --shell zsh"),
             (Shell::Fish, "is start --shell fish"),
             (Shell::Xonsh, "'is', 'start', '--shell', 'xonsh'"),
+            (
+                Shell::Pwsh,
+                "$start = @('start', '--shell', $(if ( $PSVersionTable.PSEdition -eq 'Core' ) { 'pwsh' } else { 'powershell' }))",
+            ),
             (Shell::Nu, "^is start --shell nu"),
         ] {
             let init = init_file_contents(shell);
             assert!(init.contains(start), "{shell:?}: {init}");
         }
-        let ps = init_file_contents(Shell::Pwsh);
-        assert!(ps.contains("is start --shell $(if ( $PSVersionTable.PSEdition -eq 'Core' ) { 'pwsh' } else { 'powershell' })"), "{ps}");
     }
 
     /// #216: `bash -i -c …` (the alias probe, or any script run that way)

@@ -12,6 +12,7 @@ use std::ptr;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Console::*;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::*;
 
@@ -666,6 +667,35 @@ impl PtyHandle for WindowsPty {
     fn waker(&self) -> Waker {
         self.waker.clone()
     }
+}
+
+/// The file name of the parent's executable, e.g. `pwsh.exe`.
+pub fn parent_process_name() -> Option<String> {
+    let mut processes = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = mem::zeroed();
+        entry.dwSize = mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let name = &entry.szExeFile;
+            let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            processes.push((
+                entry.th32ProcessID,
+                entry.th32ParentProcessID,
+                String::from_utf16_lossy(&name[..len]),
+            ));
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    let own = std::process::id();
+    let (_, parent, _) = processes.iter().find(|(id, ..)| *id == own)?;
+    let (.., name) = processes.iter().find(|(id, ..)| id == parent)?;
+    Some(name.clone())
 }
 
 /// Saved original console modes for restore.

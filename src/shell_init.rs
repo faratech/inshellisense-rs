@@ -6,10 +6,9 @@
 //! `~/.bashrc` / `~/.zshrc` / etc. that previously had the upstream
 //! line.
 //!
-//! `install()` is our own legacy convenience that appends an auto-exec
-//! wrapper to `~/.bashrc` (`exec is start` on every interactive bash);
-//! kept for backwards compatibility with the phase-0 flow, but not the
-//! default path.
+//! `install()` is our own legacy convenience that appends the code to start
+//! a session to `~/.bashrc` itself; kept for backwards compatibility with the
+//! phase-0 flow, but not the default path.
 
 use crate::shell::Shell;
 use anyhow::{Context, Result};
@@ -21,23 +20,17 @@ const MARKER_END: &str = "# <<< inshellisense-rs init <<<";
 /// Shared by profile diagnostics and editors so they accept the same inputs.
 pub(crate) const MAX_RC_BYTES: u64 = 16 * 1024 * 1024;
 
-/// rc files are edited as raw bytes, never as `String`. A shell profile is
-/// only required to be *shell*-readable, not valid UTF-8 — it may contain
-/// latin-1 aliases, mid-file binary, or any other locale's bytes. Decoding
-/// one lossily and writing the result back would silently corrupt it, and
-/// `read_to_string(..).unwrap_or_default()` would truncate it outright.
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
+// rc files are edited as raw bytes, never as `String`. A shell profile is
+// only required to be *shell*-readable, not valid UTF-8 — it may contain
+// latin-1 aliases, mid-file binary, or any other locale's bytes. Decoding
+// one lossily and writing the result back would silently corrupt it, and
+// `read_to_string(..).unwrap_or_default()` would truncate it outright.
 
 #[cfg(test)]
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    find_bytes(haystack, needle).is_some()
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 /// Read an rc file as raw bytes. A missing file reads as empty; every other
@@ -72,20 +65,61 @@ fn trim_ascii(mut line: &[u8]) -> &[u8] {
     line
 }
 
-/// The auto-exec wrapper appended to `~/.bashrc` by `is install`.
-/// Not used by `is init bash` — that path emits upstream's source
-/// snippet instead.
+/// Replace `rc` in one step, so that no failure leaves half a profile (#209).
+///
+/// A symlink, as dotfile managers use, stays one: its target is replaced. The
+/// file keeps its mode and, where we may set it, its owner.
+fn write_rc(rc: &Path, contents: &[u8]) -> Result<()> {
+    let target = std::fs::canonicalize(rc).unwrap_or_else(|_| rc.to_path_buf());
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let existing = std::fs::metadata(&target).ok();
+        let mut name = std::ffi::OsString::from(".");
+        name.push(target.file_name().unwrap_or_default());
+        name.push(format!(".{}.tmp", std::process::id()));
+        let tmp = target.with_file_name(name);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let written = (|| {
+            if let Some(existing) = existing {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, fchown};
+                    let _ = fchown(&file, Some(existing.uid()), Some(existing.gid()));
+                }
+                file.set_permissions(existing.permissions())?;
+            }
+            file.write_all(contents)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &target)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    };
+    write()
+        .or_else(|error| match error.kind() {
+            // A file we may write in a directory we may not, or one mounted
+            // on its own: there is no other way to change it.
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
+                if target.exists() =>
+            {
+                std::fs::write(&target, contents)
+            }
+            _ => Err(error),
+        })
+        .with_context(|| format!("writing {}", rc.display()))
+}
+
+/// The block appended to `~/.bashrc` by `is install`: what the generated init
+/// file does outside a session (#280). Not used by `is init bash`, which emits
+/// upstream's source snippet instead.
 pub fn wrapper_snippet() -> String {
-    format!(
-        r#"{MARKER}
-if [[ $- == *i* ]] && [[ -z "${{INSH_RS:-}}" ]] && [[ -z "${{ISTERM:-}}" ]] \
-   && [[ -z "${{VSCODE_RESOLVING_ENVIRONMENT:-}}" ]] \
-   && command -v is >/dev/null 2>&1; then
-    exec is start
-fi
-{MARKER_END}
-"#
-    )
+    let start = crate::resources::bash_start("if [ -z \"${ISTERM:-}${INSH_RS:-}\" ] &&");
+    format!("{MARKER}\n{start}fi\n{MARKER_END}\n")
 }
 
 /// Upstream-parity init snippet for each shell. The path template
@@ -160,20 +194,49 @@ fn append_snippet(
         new.push(b'\n');
     }
     new.extend_from_slice(snippet.as_bytes());
-    std::fs::write(rc, new).with_context(|| format!("writing {}", rc.display()))?;
+    write_rc(rc, &new)?;
     Ok(true)
 }
 
 pub fn install() -> Result<()> {
     let home = crate::paths::home().ok_or_else(|| anyhow::anyhow!("no HOME"))?;
     let rc = home.join(".bashrc");
-    if !append_snippet(&rc, &has_wrapper_block, &wrapper_snippet())? {
+    let snippet = wrapper_snippet();
+    if replace_outdated_block(&rc, &snippet)? {
+        println!("is: updated the block in {}", rc.display());
+        return Ok(());
+    }
+    if !append_snippet(&rc, &has_wrapper_block, &snippet)? {
         println!("is: already installed in {}", rc.display());
         return Ok(());
     }
     println!("is: installed into {}", rc.display());
     println!("Open a new terminal or run `exec bash` to try it.");
     Ok(())
+}
+
+/// Put `snippet` in the place of a block that another version installed.
+fn replace_outdated_block(rc: &Path, snippet: &str) -> Result<bool> {
+    let text = read_rc_bytes(rc)?;
+    let blocks = marker_blocks(&text);
+    let Some(first) = blocks.first() else {
+        return Ok(false);
+    };
+    let current = |block: &std::ops::Range<usize>| {
+        let lines = |text: &[u8]| -> Vec<Vec<u8>> {
+            let lines = text.split(|b| *b == b'\n').map(trim_ascii);
+            lines.map(<[u8]>::to_vec).collect()
+        };
+        lines(trim_ascii(&text[block.clone()])) == lines(trim_ascii(snippet.as_bytes()))
+    };
+    if blocks.iter().all(current) {
+        return Ok(false);
+    }
+    let mut new = text[..first.start].to_vec();
+    new.extend_from_slice(snippet.as_bytes());
+    new.extend_from_slice(&remove_marker_blocks(&text[first.end..]));
+    write_rc(rc, &new)?;
+    Ok(true)
 }
 
 pub fn install_rc(shell: Shell) -> Result<()> {
@@ -216,20 +279,51 @@ pub fn has_source_line(shell: Shell, contents: &[u8]) -> bool {
         .any(|line| trim_ascii(line) == marker.as_bytes())
 }
 
-/// Is the `is install` auto-exec wrapper present, opened *and* closed?
+/// Is the `is install` wrapper present, opened *and* closed?
 /// Both markers must be real (uncommented) lines (#108): a commented-out
 /// marker block is not an installation, matching `has_source_line`.
 pub fn has_wrapper_block(contents: &[u8]) -> bool {
-    let mut opened = false;
+    !marker_blocks(contents).is_empty()
+}
+
+/// The blocks `is install` wrote, as byte ranges with their line ends.
+///
+/// Markers are whole lines: the text also occurs in comments and quoted
+/// strings (#168). A block runs from the last opening marker before a closing
+/// one, so an opener that lost its end does not take in the lines that follow
+/// it (#207).
+fn marker_blocks(contents: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut blocks = Vec::new();
+    let mut opened = None;
+    let mut at = 0;
     for line in contents.split_inclusive(|b| *b == b'\n') {
-        let line = trim_ascii(line);
-        if line == MARKER.as_bytes() {
-            opened = true;
-        } else if opened && line == MARKER_END.as_bytes() {
-            return true;
+        let end = at + line.len();
+        match trim_ascii(line) {
+            line if line == MARKER.as_bytes() => opened = Some(at),
+            line if line == MARKER_END.as_bytes() => {
+                blocks.extend(opened.take().map(|start| start..end));
+            }
+            _ => {}
         }
+        at = end;
     }
-    false
+    blocks
+}
+
+/// Is what we installed the last thing the profile does? Blank lines and
+/// comments may follow it.
+pub fn installed_last(shell: Shell, contents: &[u8]) -> bool {
+    let is_code = |line: &[u8]| !line.is_empty() && !line.starts_with(b"#");
+    let last_code = |text: &[u8]| -> Option<Vec<u8>> {
+        let mut lines = text.split(|b| *b == b'\n').map(trim_ascii);
+        lines.rfind(|line| is_code(line)).map(<[u8]>::to_vec)
+    };
+    if let Some(block) = marker_blocks(contents).last()
+        && last_code(&contents[block.end..]).is_none()
+    {
+        return true;
+    }
+    last_code(contents).is_some_and(|line| line == source_marker(shell).as_bytes())
 }
 
 /// Remove everything this tool installs, so a caller can inspect what is
@@ -241,23 +335,10 @@ pub fn strip_our_entries(shell: Shell, contents: &[u8]) -> Vec<u8> {
     remove_exact_snippet(&stripped, source_marker(shell).as_bytes())
 }
 
-pub fn wrapper_marker() -> &'static str {
-    MARKER
-}
-
-pub fn wrapper_end_marker() -> &'static str {
-    MARKER_END
-}
-
 pub fn remove_installed_entries() -> Result<Vec<std::path::PathBuf>> {
     let mut touched = Vec::new();
     if let Some(rc) = crate::paths::home().map(|h| h.join(".bashrc")) {
-        remove_from_rc(
-            &rc,
-            &[wrapper_snippet().trim().to_string()],
-            true,
-            &mut touched,
-        )?;
+        remove_from_rc(&rc, &[], true, &mut touched)?;
     }
     for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::Xonsh] {
         if let Some(rc) = crate::paths::shell_rc_file(shell) {
@@ -287,29 +368,21 @@ fn remove_from_rc(
         text = remove_exact_snippet(&text, snippet.as_bytes());
     }
     if text != original {
-        std::fs::write(rc, &text).with_context(|| format!("writing {}", rc.display()))?;
+        write_rc(rc, &text)?;
         touched.push(rc.to_path_buf());
     }
     Ok(())
 }
 
 fn remove_marker_blocks(text: &[u8]) -> Vec<u8> {
-    let mut text = text.to_vec();
-    while let Some(start) = find_bytes(&text, MARKER.as_bytes()) {
-        let Some(end_rel) = find_bytes(&text[start..], MARKER_END.as_bytes()) else {
-            break;
-        };
-        let mut end = start + end_rel + MARKER_END.len();
-        // Consume the block's own line terminator, CRLF or LF.
-        if text.get(end) == Some(&b'\r') {
-            end += 1;
-        }
-        if text.get(end) == Some(&b'\n') {
-            end += 1;
-        }
-        text.drain(start..end);
+    let mut kept = Vec::with_capacity(text.len());
+    let mut at = 0;
+    for block in marker_blocks(text) {
+        kept.extend_from_slice(&text[at..block.start]);
+        at = block.end;
     }
-    text
+    kept.extend_from_slice(&text[at..]);
+    kept
 }
 
 /// Drop whole lines equal to `snippet`, leaving every other line — and its
@@ -474,6 +547,81 @@ mod tests {
             .unwrap();
         assert_eq!(after, prefix);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn removed(text: &str) -> String {
+        String::from_utf8(remove_marker_blocks(text.as_bytes())).unwrap()
+    }
+
+    /// #168: a mention of the marker inside a line is the user's.
+    #[test]
+    fn markers_inside_other_lines_are_left_alone() {
+        let text = format!("echo \"{MARKER}\"\nkeep me\n{MARKER_END}\nend\n");
+        assert_eq!(removed(&text), text);
+    }
+
+    /// #207: an opener without an end does not take the lines after it along.
+    #[test]
+    fn a_stray_marker_does_not_take_the_lines_after_it() {
+        let block = wrapper_snippet();
+        assert_eq!(
+            removed(&format!("{MARKER}\nMY_PRECIOUS=1\n{block}after\n{block}")),
+            format!("{MARKER}\nMY_PRECIOUS=1\nafter\n")
+        );
+    }
+
+    /// #280: installing again brings an old block up to date, in its place.
+    #[test]
+    fn an_outdated_block_is_replaced() {
+        let dir = tempdir("outdated-block");
+        let rc = dir.join(".bashrc");
+        let old = format!("{MARKER}\n    exec is start\nfi\n{MARKER_END}\n");
+        std::fs::write(&rc, format!("before\n{old}after\n")).unwrap();
+        let snippet = wrapper_snippet();
+        assert!(replace_outdated_block(&rc, &snippet).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&rc).unwrap(),
+            format!("before\n{snippet}after\n")
+        );
+        assert!(!replace_outdated_block(&rc, &snippet).unwrap());
+        assert!(!snippet.contains("exec "), "{snippet}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #209: the profile is replaced in one step, and stays what it was: a
+    /// symlink into a dotfiles repository, with its mode.
+    #[cfg(unix)]
+    #[test]
+    fn profiles_are_replaced_atomically_and_keep_link_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempdir("atomic-rc");
+        let real = dir.join("dotfiles-bashrc");
+        std::fs::write(&real, "a=1\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let before = std::fs::metadata(&real).unwrap().ino();
+        let rc = dir.join(".bashrc");
+        std::os::unix::fs::symlink("dotfiles-bashrc", &rc).unwrap();
+        assert!(append_snippet(&rc, &has_wrapper_block, &wrapper_snippet()).unwrap());
+        assert!(rc.symlink_metadata().unwrap().is_symlink());
+        let after = std::fs::metadata(&real).unwrap();
+        assert_eq!(after.permissions().mode() & 0o777, 0o640);
+        assert_ne!(after.ino(), before, "written in place");
+        assert!(std::fs::read(&real).unwrap().starts_with(b"a=1\n"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "left a file");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #170: a commented copy at the end does not make the live line last.
+    #[test]
+    fn only_live_lines_count_as_last() {
+        let last = |text: String| installed_last(Shell::Bash, text.as_bytes());
+        assert!(!last(format!(
+            "{BASH_SNIPPET}\nalias x=1\n# {BASH_SNIPPET}\n"
+        )));
+        assert!(last(format!("alias x=1\n{BASH_SNIPPET}\n\n# the end\n")));
+        assert!(last(format!("alias x=1\n{}\n", wrapper_snippet())));
+        assert!(!last(format!("{}alias x=1\n", wrapper_snippet())));
+        assert!(!last(format!("{MARKER}\n(no close)\n")));
     }
 
     fn tempdir(tag: &str) -> std::path::PathBuf {

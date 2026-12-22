@@ -140,6 +140,32 @@ pub fn install_signal_handlers() {
     windows::install_signal_handlers();
 }
 
+/// The name of the process that started this one, or the path of its
+/// executable. `None` where it cannot be told.
+pub fn parent_process_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::parent_process_name()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ppid = std::os::unix::process::parent_id();
+        let name = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
+        Some(name.trim_end().to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 256];
+        let ppid = std::os::unix::process::parent_id() as i32;
+        // SAFETY: `buf` is writable for the length given.
+        let n = unsafe { libc::proc_name(ppid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let name = buf.get(..usize::try_from(n).ok()?)?;
+        (n > 0).then(|| String::from_utf8_lossy(name).into_owned())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    None
+}
+
 /// Find a binary on PATH (platform-aware separator + .exe suffix).
 ///
 /// Only a file the OS would actually run counts as a match: a directory or a

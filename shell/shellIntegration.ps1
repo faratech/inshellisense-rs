@@ -24,7 +24,7 @@ function Global:__IS-Escape-Value([string]$value) {
 
 function Global:Prompt() {
     $Result = "$([char]0x1b)]6973;PS`a"
-    $OriginalPrompt += $Global:__IsOriginalPrompt.Invoke()
+    $OriginalPrompt = $Global:__IsOriginalPrompt.Invoke()
     $Result += $OriginalPrompt
     $Result += "$([char]0x1b)]6973;PE`a"
 

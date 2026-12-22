@@ -23,6 +23,8 @@ pub fn list(plain: bool, shell: Option<Shell>) -> Result<()> {
         let aliases = crate::alias::load(sh);
         let mut alias_names: Vec<String> = aliases.into_keys().collect();
         alias_names.sort();
+        // An alias may have the name of a command that has a spec (#174).
+        names.retain(|name| alias_names.binary_search(name).is_err());
         alias_names.append(&mut names);
         names = alias_names;
     }
